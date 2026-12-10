@@ -245,6 +245,7 @@ export function runGasSimTests() {
 
   // 8. 라운드 승패 누적 점수 + 조기 재대결 투표 보존 및 전원 동의 시 rematch_approved
   {
+    callPost({ action: 'push_event', code: code2p, clientId: 'c1', type: 'start_match', payload: {} });
     const res1 = callPost({
       action: 'push_event',
       code: code2p,
@@ -682,6 +683,118 @@ function runGasSecurityTests() {
     h.callPost({ action: 'admin_update_system', adminToken, patch: { allowGuestPlay: true, maintenanceMode: true } });
     assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b' }).error, 'MAINTENANCE');
     assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b', adminToken }).ok, true);
+    passed++;
+  }
+
+  // G1. 경기 중 퇴장·기권·연결 끊김이면 경기가 끝나야 함
+  {
+    const h = loadGasHarness();
+    const a = h.callPost({ action: 'auth_register', username: 'gone1', password: 'pw1234', nickname: 'gone1' });
+    const b = h.callPost({ action: 'auth_register', username: 'gone2', password: 'pw1234', nickname: 'gone2' });
+    const open = (n) => {
+      const code = h.callPost({ action: 'create_room', maxPlayers: n, clientId: 'p0', token: a.token }).room.code;
+      for (let i = 1; i < n; i++) {
+        h.callPost({ action: 'join_room', code, clientId: 'p' + i, token: i === 1 ? b.token : '' });
+        h.callPost({ action: 'set_ready', code, clientId: 'p' + i, ready: true });
+      }
+      assert.equal(h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'start_match', payload: {} }).ok, true);
+      return code;
+    };
+    const events = (code, who) => h.callPost({ action: 'poll_events', code, clientId: who, lastSeq: 0 }).events;
+
+    // 방장이 나가면 남은 사람이 이기고 새 방장이 된다
+    let code = open(2);
+    atLater(9000, () => h.callPost({ action: 'leave_room', code, clientId: 'p0' }));
+    let st = h.callPost({ action: 'sync_state', code, clientId: 'p1' });
+    assert.equal(st.mySlot, 'host');
+    assert.equal(st.room.phase, 'lobby');
+    assert.equal(st.room.seriesScores.host, 1, '남은 사람의 승리로 기록');
+    let ev = events(code, 'p1').find((e) => e.type === 'match_aborted');
+    assert.equal(ev.payload.winnerSlot, 'guest');
+    const rank = () => Object.fromEntries(h.callPost({ action: 'get_rankings' }).rankings.map((r) => [r.nickname, r.wins]));
+    assert.equal(rank().gone2, 1, '나간 쪽이 패배로 기록');
+
+    // 탭을 닫아 소식이 끊기면 상대의 신호(하트비트)로 정리
+    code = open(2);
+    atLater(20000, () => h.callPost({ action: 'heartbeat', code, clientId: 'p0' }));
+    assert.equal(h.callPost({ action: 'sync_state', code, clientId: 'p0' }).room.phase, 'countdown');
+    atLater(31000, () => h.callPost({ action: 'heartbeat', code, clientId: 'p0' }));
+    st = h.callPost({ action: 'sync_state', code, clientId: 'p0' });
+    assert.equal(st.room.phase, 'lobby');
+    assert.equal(st.room.players.guest, undefined);
+
+    // 기권(방에는 남음). 방장이 경기 중 대기실로 가도 기권
+    code = open(2);
+    h.callPost({ action: 'push_event', code, clientId: 'p1', type: 'match_leave', payload: {} });
+    assert.equal(h.callPost({ action: 'sync_state', code }).room.seriesScores.host, 1);
+    h.callPost({ action: 'set_ready', code, clientId: 'p1', ready: true });
+    h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'start_match', payload: {} });
+    h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'phase_change', payload: { phase: 'lobby' } });
+    assert.equal(h.callPost({ action: 'sync_state', code }).room.seriesScores.guest, 1);
+    // 끝난 뒤 늦게 온 알림·결과는 무시
+    h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'phase_change', payload: { phase: 'playing' } });
+    h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'round_result', payload: { winnerSlot: 'host' } });
+    st = h.callPost({ action: 'sync_state', code });
+    assert.equal(st.room.phase, 'lobby');
+    assert.equal(st.room.seriesScores.host, 1);
+
+    // 3인은 승자 없이 끝나고, 남은 2명의 재대결 투표로는 시작되지 않음
+    code = open(3);
+    h.callPost({ action: 'leave_room', code, clientId: 'p2' });
+    ev = events(code, 'p0').find((e) => e.type === 'match_aborted');
+    assert.equal(ev.payload.winnerSlot, null);
+    h.callPost({ action: 'push_event', code, clientId: 'p0', type: 'rematch_vote', payload: {} });
+    h.callPost({ action: 'push_event', code, clientId: 'p1', type: 'rematch_vote', payload: {} });
+    assert.equal(h.callPost({ action: 'sync_state', code }).room.phase, 'lobby');
+    passed++;
+  }
+
+  // G2. 빠른 매칭: 취소·겹친 요청·자리 비운 사람
+  {
+    const h = loadGasHarness();
+    const q = (id) => h.callPost({ action: 'quick_match', clientId: id });
+    q('a');
+    h.callPost({ action: 'quick_cancel', clientId: 'a' });
+    assert.equal(q('b').matched, false, '취소한 사람과는 매칭되지 않음');
+    const m = q('c');
+    assert.equal(m.matched, true);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(q('b').room.code, m.room.code, '겹친 요청에도 같은 방');
+      assert.equal(q('c').room.code, m.room.code);
+    }
+    assert.equal(q('d').matched, false, '이미 매칭된 사람이 다시 줄 서 있지 않음');
+    assert.equal(atLater(9000, () => q('e')).matched, false, '자리를 비운 사람은 제외');
+    // 매칭된 직후 취소하면 그 방에서도 나간다
+    h.callPost({ action: 'quick_cancel', clientId: 'b' });
+    const left = h.callPost({ action: 'sync_state', code: m.room.code, clientId: 'c' });
+    assert.equal(left.mySlot, 'host');
+    assert.equal(Object.keys(left.room.players).length, 1);
+    passed++;
+  }
+
+  // G3. 실시간 위치는 쌓이지 않고, 묶음 전송·큰 기록에도 저장이 멈추지 않음. 공동 우승 기록
+  {
+    const h = loadGasHarness();
+    const code = h.callPost({ action: 'create_room', maxPlayers: 3, clientId: 'h' }).room.code;
+    for (const g of ['g', 'k']) {
+      h.callPost({ action: 'join_room', code, clientId: g });
+      h.callPost({ action: 'set_ready', code, clientId: g, ready: true });
+    }
+    const push = (clientId, type, payload) => h.callPost({ action: 'push_event', code, clientId, type, payload });
+    push('h', 'start_match', {});
+    const seq0 = h.callPost({ action: 'sync_state', code }).room.seq;
+    for (let i = 0; i < 200; i++) push('h', 'rt_delta', { i, pad: 'x'.repeat(1500) });
+    const rt = h.callPost({ action: 'poll_events', code, clientId: 'g', lastSeq: seq0 });
+    assert.equal(rt.events.length, 0);
+    assert.equal(rt.rt.host.payload.i, 199);
+    push('g', 'game_evt', { batch: [{ n: 1 }, { n: 2 }, { n: 3 }] });
+    assert.deepEqual(h.callPost({ action: 'poll_events', code, clientId: 'h', lastSeq: seq0 }).events.map((e) => e.payload.n), [1, 2, 3]);
+    let last = 0;
+    for (let i = 0; i < 200; i++) last = push('g', 'game_evt', { pad: 'x'.repeat(2000) }).seq;
+    assert.equal(h.callPost({ action: 'sync_state', code }).room.seq, last, '기록이 커져도 저장됨');
+    const end = push('h', 'round_result', { winnerSlots: ['guest', 'guest2'] });
+    assert.deepEqual([end.room.seriesScores.host || 0, end.room.seriesScores.guest, end.room.seriesScores.guest2], [0, 1, 1]);
+    assert.equal(push('h', 'round_result', { winnerSlots: ['nobody'] }).ok, false);
     passed++;
   }
 

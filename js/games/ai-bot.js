@@ -81,7 +81,16 @@ const WORD_DICT = [
   '부모', '모자', '자전거', '거울', '울음', '음식', '식당', '당근', '근육', '육지',
   '주말', '말투', '투수', '수박', '박수', '수영', '영웅', '웅덩이', '이불', '불꽃',
   '꽃잎', '잎새', '새벽', '벽지', '지우개', '개구리', '리본', '본능', '능력', '역사',
-  '사자', '자동차', '차고', '고양이', '이름', '마음', '컴퓨터', '터널', '널뛰기'
+  '사자', '자동차', '차고', '고양이', '이름', '마음', '컴퓨터', '터널', '널뛰기',
+  '나무', '무지개', '나라', '라면', '면도', '도시', '시계', '계단', '단풍', '풍선', '선물', '물고기', '기린', '린스',
+  '아기', '이사', '가방', '방학', '학교', '교실', '실내', '내일', '일요일', '리더', '더위', '위로', '로봇', '봇짐',
+  '짐승', '승리', '이야기', '자연', '연필', '필통', '통신', '신발', '발목', '목소리', '리듬', '주인', '인형', '형제',
+  '제자', '전화', '화분', '분수', '수건', '건물', '물감', '감자', '자석', '석탄', '탄산', '산책', '책상', '상자',
+  '우산', '산소', '소금', '금요일', '장미', '미소', '소나기', '기름', '다리', '리모컨', '게임', '임금', '금고',
+  '고래', '래퍼', '퍼즐', '지도', '도둑', '둑길', '길거리', '리어카', '카드', '드라마', '마늘', '늘보', '보석',
+  '석류', '류머티즘', '장난감', '감기', '기타', '타조', '조개', '개미', '미로', '로마', '마을', '을지로', '하마',
+  '마차', '표정', '정원', '원숭이', '부엌', '어부', '화가', '가위', '위성', '성공', '공기', '문제', '제비', '비누',
+  '누나', '치마', '토끼', '끼니', '니트', '트럭', '럭비', '호수', '수저', '저녁'
 ];
 
 export class AiBotRunner {
@@ -94,6 +103,65 @@ export class AiBotRunner {
     this.difficulty = difficulty;
     this.lc = new TrackedLifecycle();
     this._busy = false;
+    this.mem = {}; // 게임마다 AI가 기억해 두는 것
+  }
+
+  /** 사람이 한 행동을 전달받는다. (상대의 대답이 있어야 진행되는 게임: 숫자야구·해전) */
+  onPlayerEvent(evt) {
+    const g = this.game;
+    if (!g || g.finished) return;
+    const reply = (payload) => this.lc.setTimeout(() => this._send('guest', payload), 350);
+    if (this.engineId === 'number-baseball') {
+      const bb = this._baseball();
+      if (evt.actionType === 'guess') {
+        reply({ actionType: 'result', guess: evt.guess, ...g._judge(bb.secret, evt.guess), targetSlot: 'host' });
+      } else if (evt.actionType === 'result' && evt.targetSlot === 'guest') {
+        // 힌트와 맞지 않는 숫자를 후보에서 지운다.
+        bb.pool = bb.pool.filter((n) => {
+          const r = g._judge(n, evt.guess);
+          return r.strike === evt.strike && r.ball === evt.ball;
+        });
+      }
+    } else if (this.engineId === 'battleship' && evt.actionType === 'fire') {
+      const hit = this._fleet()[evt.r]?.[evt.c] === 1;
+      reply({ actionType: 'fire_res', r: evt.r, c: evt.c, hit, attacker: 'host' });
+    }
+  }
+
+  _baseball() {
+    if (!this.mem.bb) {
+      const pool = [];
+      for (let n = 12; n < 1000; n++) {
+        const s = String(n).padStart(3, '0');
+        if (new Set(s).size === 3) pool.push(s);
+      }
+      this.mem.bb = { secret: pool[Math.floor(Math.random() * pool.length)], all: pool, pool };
+    }
+    return this.mem.bb;
+  }
+
+  /** AI의 함대: 3칸 1척, 2칸 2척을 겹치지 않게 무작위로 놓는다. */
+  _fleet() {
+    if (this.mem.fleet) return this.mem.fleet;
+    const grid = Array.from({ length: 6 }, () => new Array(6).fill(0));
+    for (const len of [3, 2, 2]) {
+      for (;;) {
+        const across = Math.random() < 0.5;
+        const r = Math.floor(Math.random() * (across ? 6 : 7 - len));
+        const c = Math.floor(Math.random() * (across ? 7 - len : 6));
+        const cells = Array.from({ length: len }, (_, i) => (across ? [r, c + i] : [r + i, c]));
+        if (cells.some(([y, x]) => grid[y][x])) continue;
+        for (const [y, x] of cells) grid[y][x] = 1;
+        break;
+      }
+    }
+    this.mem.fleet = grid;
+    return grid;
+  }
+
+  /** 난이도에 따라 값을 고른다 */
+  _by(easy, normal, hard) {
+    return this.difficulty === 'easy' ? easy : this.difficulty === 'hard' ? hard : normal;
   }
 
   _speedFactor() {
@@ -177,14 +245,15 @@ export class AiBotRunner {
     if ((id === 'sumo-2p' || id === 'sumo-3p' || id === 'sumo-4p') && g.state) {
       for (const s of this.aiSlots) {
         const p = g.state[s];
-        const target = g.state.host;
+        const target = g.state.host.alive === false
+          ? this.aiSlots.filter((o) => o !== s).map((o) => g.state[o]).find((o) => o?.alive !== false) : g.state.host;
         if (!p || (p.alive === false) || !target) continue;
         const cx = (g.w || 460) / 2, cy = (g.h || 460) / 2;
         const distCenter = Math.hypot(p.x - cx, p.y - cy);
-        const goal = distCenter > 130 ? { x: cx, y: cy } : target;
+        const goal = distCenter > (g.ringR || 190) * 0.8 ? { x: cx, y: cy } : target;
         const ang = Math.atan2(goal.y - p.y, goal.x - p.x);
-        const spd = this.difficulty === 'hard' ? 110 : 75;
-        this._sendRt(s, { kind: 'pos', x: p.x + Math.cos(ang) * 2.2, y: p.y + Math.sin(ang) * 2.2, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd });
+        const power = this._by(0.55, 0.8, 1);
+        this._sendRt(s, { kind: 'in', dx: Math.cos(ang) * power, dy: Math.sin(ang) * power });
       }
       return;
     }
@@ -234,12 +303,17 @@ export class AiBotRunner {
       for (const s of this.aiSlots) {
         const p = g.pos[s];
         if (!p) continue;
-        const target = g.bomber === s ? g.pos.host : g.pos[g.bomber];
+        if (!g.alive[s]) continue;
+        const near = this.players
+          .filter((o) => o !== s && g.alive[o])
+          .sort((a, b) => Math.hypot(g.pos[a].x - p.x, g.pos[a].y - p.y) - Math.hypot(g.pos[b].x - p.x, g.pos[b].y - p.y))[0];
+        const target = g.bomber === s ? g.pos[near] : g.pos[g.bomber];
         if (!target) continue;
         const dir = g.bomber === s ? 1 : -1;
+        const step = this._by(6, 9, 12);
         const ang = Math.atan2(target.y - p.y, target.x - p.x);
-        const nx = Math.max(20, Math.min(g.w - 20, p.x + dir * Math.cos(ang) * 4.5));
-        const ny = Math.max(20, Math.min(g.h - 20, p.y + dir * Math.sin(ang) * 4.5));
+        const nx = Math.max(20, Math.min(g.w - 20, p.x + dir * Math.cos(ang) * step));
+        const ny = Math.max(20, Math.min(g.h - 20, p.y + dir * Math.sin(ang) * step));
         this._sendRt(s, { kind: 'pos', x: nx, y: ny });
       }
       return;
@@ -249,11 +323,16 @@ export class AiBotRunner {
       for (const s of this.aiSlots) {
         if (!g.alive?.[s]) continue;
         const p = g.pos[s];
-        const nextAng = g.angle + 0.55;
-        const tx = 230 + Math.cos(nextAng + Math.PI / 2) * 120;
-        const ty = 230 + Math.sin(nextAng + Math.PI / 2) * 120;
+        const mine = Math.atan2(p.y - 230, p.x - 230);
+        let off = (g.angle + Math.PI / 2 - mine) % Math.PI; // 가장 가까운 '빔 사이'까지의 각도
+        if (off > Math.PI / 2) off -= Math.PI;
+        if (off < -Math.PI / 2) off += Math.PI;
+        const tx = 230 + Math.cos(mine + off) * 75;
+        const ty = 230 + Math.sin(mine + off) * 75;
+        const dist = Math.hypot(tx - p.x, ty - p.y);
+        const step = Math.min(dist, this._by(9, 12, 15));
         const ang = Math.atan2(ty - p.y, tx - p.x);
-        this._sendRt(s, { kind: 'pos', x: p.x + Math.cos(ang) * 5, y: p.y + Math.sin(ang) * 5 });
+        this._sendRt(s, { kind: 'pos', x: p.x + Math.cos(ang) * step, y: p.y + Math.sin(ang) * step });
       }
       return;
     }
@@ -268,6 +347,15 @@ export class AiBotRunner {
       return;
     }
 
+    if (id === 'neon-maze' && g.maze) {
+      const now = performance.now();
+      if (now - (this.mem.mazeAt || 0) < this._by(420, 290, 200)) return;
+      this.mem.mazeAt = now;
+      const next = this._mazeStep(g);
+      if (next) this._send('guest', { actionType: 'pos', slot: 'guest', r: next[0], c: next[1] });
+      return;
+    }
+
     if (id === 'tank-duel' && g.tanks) {
       const me = g.tanks.guest;
       const opp = g.tanks.host;
@@ -276,6 +364,46 @@ export class AiBotRunner {
       const ny = Math.max(30, Math.min(g.h - 30, me.y + Math.sin(Date.now() / 600) * 3));
       this._sendRt('guest', { kind: 'tank', x: me.x, y: ny, angle: ang });
     }
+  }
+
+  /** 미로에서 출구로 가는 가장 짧은 길의 다음 칸 */
+  _mazeStep(g) {
+    const from = g.pos.guest;
+    const key = (r, c) => r * g.cols + c;
+    const prev = new Map([[key(g.goal.r, g.goal.c), null]]);
+    const q = [[g.goal.r, g.goal.c]];
+    while (q.length) {
+      const [r, c] = q.shift();
+      if (r === from.r && c === from.c) return prev.get(key(r, c));
+      for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const nr = r + dr, nc = c + dc;
+        if (g.maze[nr]?.[nc] === 0 && !prev.has(key(nr, nc))) {
+          prev.set(key(nr, nc), [r, c]);
+          q.push([nr, nc]);
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 쿼리도: 그 칸에서 목표 줄까지 몇 칸 남았는지 */
+  _quoridorDist(g, r, c) {
+    const seen = new Set([`${r},${c}`]);
+    let layer = [[r, c]];
+    for (let d = 0; layer.length; d++) {
+      const next = [];
+      for (const [y, x] of layer) {
+        if (y === 4) return d;
+        for (const [dy, dx] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+          const k = `${y + dy},${x + dx}`;
+          if (seen.has(k) || g._isBlocked(y, x, y + dy, x + dx)) continue;
+          seen.add(k);
+          next.push([y + dy, x + dx]);
+        }
+      }
+      layer = next;
+    }
+    return 99;
   }
 
   _stepTurnAndSpeed() {
@@ -334,15 +462,10 @@ export class AiBotRunner {
 
     // 6. 미니 쿼리도
     if (id === 'mini-quoridor' && g.turn === 'guest') {
-      const p = g.pawns.guest;
-      const dirs = [[1, 0], [0, 1], [0, -1], [-1, 0]];
-      for (const [dr, dc] of dirs) {
-        const nr = p.r + dr, nc = p.c + dc;
-        if (nr >= 0 && nr < 5 && nc >= 0 && nc < 5 && !g._isBlocked(p.r, p.c, nr, nc)) {
-          this._send('guest', { actionType: 'move', slot: 'guest', r: nr, c: nc });
-          break;
-        }
-      }
+      const best = g._pawnTargets('guest')
+        .map((t) => ({ ...t, d: this._quoridorDist(g, t.r, t.c) }))
+        .sort((a, b) => a.d - b.d)[0];
+      if (best) this._send('guest', { actionType: 'move', slot: 'guest', r: best.r, c: best.c });
       return;
     }
 
@@ -355,23 +478,19 @@ export class AiBotRunner {
 
     // 8. 체커
     if (id === 'checkers' && g.turn === 'guest') {
+      const jumps = [], steps = [];
       for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
         const p = g.board[r][c];
-        if (p === 2 || p === 4) {
-          const steps = p === 4 ? [[-2, -2], [-2, 2], [2, -2], [2, 2], [1, -1], [1, 1], [-1, -1], [-1, 1]] : [[2, -2], [2, 2], [1, -1], [1, 1]];
-          for (const [dr, dc] of steps) {
-            const nr = r + dr, nc = c + dc;
-            if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8 && g.board[nr][nc] === 0) {
-              if (Math.abs(dr) === 2) {
-                const mid = g.board[r + dr / 2][c + dc / 2];
-                if (mid !== 1 && mid !== 3) continue;
-              }
-              this._send('guest', { actionType: 'move', sr: r, sc: c, r: nr, c: nc, slot: 'guest' });
-              return;
-            }
-          }
+        if (p !== 2 && p !== 4) continue;
+        for (const dr of p === 4 ? [-1, 1] : [1]) for (const dc of [-1, 1]) {
+          const near = g.board[r + dr]?.[c + dc];
+          if (near === 0) steps.push([r, c, r + dr, c + dc]);
+          else if ((near === 1 || near === 3) && g.board[r + dr * 2]?.[c + dc * 2] === 0) jumps.push([r, c, r + dr * 2, c + dc * 2]);
         }
       }
+      const list = jumps.length ? jumps : steps;
+      const mv = list[Math.floor(Math.random() * list.length)];
+      if (mv) this._send('guest', { actionType: 'move', sr: mv[0], sc: mv[1], r: mv[2], c: mv[3], slot: 'guest' });
       return;
     }
 
@@ -400,28 +519,29 @@ export class AiBotRunner {
     // 11. 숫자야구
     if (id === 'number-baseball') {
       if (!g.oppSecret) {
-        this._send('guest', { actionType: 'set_secret', secret: '739' });
+        this._send('guest', { actionType: 'set_secret' });
         return;
       }
       if (g.mySecret && g.turn === 'guest') {
-        const pool = ['123', '456', '789', '258', '369', '147', g.mySecret];
-        const pick = this.difficulty === 'hard' && Math.random() < 0.35 ? g.mySecret : pool[Math.floor(Math.random() * (pool.length - 1))];
-        const res = g._judge(g.mySecret, pick);
-        this._send('guest', { actionType: 'result', guess: pick, ...res, targetSlot: 'guest' });
+        const bb = this._baseball();
+        // 쉬움은 가끔 엉뚱한 숫자를 부른다.
+        const from = !bb.pool.length || Math.random() < this._by(0.5, 0.15, 0) ? bb.all : bb.pool;
+        this._send('guest', { actionType: 'guess', guess: from[Math.floor(Math.random() * from.length)], slot: 'guest' });
       }
       return;
     }
 
     // 12. 해전 게임
     if (id === 'battleship' && g.turn === 'guest') {
+      const open = [], near = [];
       for (let r = 0; r < 6; r++) for (let c = 0; c < 6; c++) {
-        if (g.myDamaged[r][c] === 0) {
-          const hit = g.myShips[r][c] === 1;
-          g.myDamaged[r][c] = hit ? 2 : 1;
-          this._send('guest', { actionType: 'fire_res', r, c, hit, attacker: 'guest' });
-          return;
-        }
+        if (g.myDamaged[r][c] !== 0) continue;
+        open.push([r, c]);
+        if ([[-1, 0], [1, 0], [0, -1], [0, 1]].some(([dr, dc]) => g.myDamaged[r + dr]?.[c + dc] === 2)) near.push([r, c]);
       }
+      const list = near.length && Math.random() < this._by(0.4, 0.75, 1) ? near : open;
+      const t = list[Math.floor(Math.random() * list.length)];
+      if (t) this._send('guest', { actionType: 'fire', r: t[0], c: t[1], slot: 'guest' });
       return;
     }
 
@@ -452,9 +572,14 @@ export class AiBotRunner {
     // 15. 컬러 플러드
     if (id === 'color-flood' && g.turn === 'guest') {
       const cH = g.board[0][0], cG = g.board[7][7];
-      for (let i = 0; i < 5; i++) {
-        if (i !== cH && i !== cG) { this._send('guest', { actionType: 'color', colorIdx: i, slot: 'guest' }); return; }
+      // 내 땅에 붙어 있는 빈 칸이 가장 많은 색
+      const gain = [0, 0, 0, 0, 0];
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+        if (g.owner[r][c] !== 0) continue;
+        if ([[-1, 0], [1, 0], [0, -1], [0, 1]].some(([dr, dc]) => g.owner[r + dr]?.[c + dc] === 2)) gain[g.board[r][c]]++;
       }
+      const pick = [0, 1, 2, 3, 4].filter((i) => i !== cH && i !== cG).sort((a, b) => gain[b] - gain[a])[0];
+      this._send('guest', { actionType: 'color', colorIdx: pick, slot: 'guest' });
       return;
     }
 
@@ -490,8 +615,9 @@ export class AiBotRunner {
     // 19. 끝말잇기
     if (id === 'word-chain' && g.turn === 'guest') {
       const ch = g.currentWord.slice(-1);
-      const found = WORD_DICT.find((w) => w.startsWith(ch) && !g.used.has(w)) || `${ch}아름`;
-      this._send('guest', { actionType: 'word', word: found, slot: 'guest' });
+      const found = WORD_DICT.find((w) => w.startsWith(ch) && !g.used.has(w));
+      if (found) this._send('guest', { actionType: 'word', word: found, slot: 'guest' });
+      else if (g.timeLeft <= 0) this._send('guest', { actionType: 'timeout' }); // 단어가 떠오르지 않으면 AI가 진다
       return;
     }
 
@@ -561,8 +687,8 @@ export class AiBotRunner {
     // 24. 폭탄 돌리기
     if (id === 'bomb-pass-2p' || id === 'bomb-pass-3p' || id === 'bomb-pass-4p') {
       const holder = g.players?.[g.holderIdx];
-      if (this.aiSlots.includes(holder) && g.question) {
-        this._send(holder, { actionType: 'defuse', opt: g.question.ans, slot: holder });
+      if (this.aiSlots.includes(holder) && g.question && Math.random() < this._by(0.25, 0.4, 0.65)) {
+        this._send(holder, { actionType: 'defuse', opt: g.question.ans, slot: holder, qn: g.qn });
       }
       return;
     }
@@ -576,7 +702,7 @@ export class AiBotRunner {
       const mIdx = g.moles?.findIndex((m) => m > 0);
       if (mIdx >= 0) {
         const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-        this._send(ai, { actionType: 'whack', idx: mIdx, slot: ai });
+        this._send(ai, { actionType: 'whack', idx: mIdx, wave: g.wave, slot: ai });
       }
       return;
     }
@@ -584,7 +710,7 @@ export class AiBotRunner {
       for (const s of this.aiSlots) {
         if (g.results?.[s] == null) {
           const ms = this.difficulty === 'hard' ? 210 : this.difficulty === 'easy' ? 480 : 320;
-          this._send(s, { actionType: 'react', ms: ms + Math.floor(Math.random() * 80), slot: s });
+          this._send(s, { actionType: 'react', ms: ms + Math.floor(Math.random() * 80), slot: s, round: g.round });
         }
       }
       return;
@@ -600,15 +726,11 @@ export class AiBotRunner {
       return;
     }
     if ((id === 'math-2p' || id === 'math-3p' || id === 'math-4p') && Math.random() < 0.45) {
-      const q = g.questions?.[g.qIdx];
-      if (q) {
-        const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-        this._send(ai, { actionType: 'ans', opt: q.ans, slot: ai });
-      }
+      this._claim(g);
       return;
     }
     if (id === 'dobble-2p' && Math.random() < 0.4) {
-      this._send('guest', { actionType: 'claim', sym: g.target, slot: 'guest' });
+      this._claim(g);
       return;
     }
     if (id === 'sliding-puzzle' || id === 'brick-breaker-2p') {
@@ -630,6 +752,44 @@ export class AiBotRunner {
     }
 
     // 26. 3/4인 파티 게임들
+    if ((id === 'pattern-3p' || id === 'pattern-4p') && !g.showing) {
+      this.mem.step = this.mem.step || {};
+      for (const s of this.aiSlots) {
+        if (Math.random() >= this._by(0.4, 0.55, 0.75)) continue;
+        if (Math.random() < this._by(0.14, 0.07, 0.02)) this.mem.step[s] = 0; // 틀려서 처음부터
+        else this.mem.step[s] = (this.mem.step[s] || 0) + 1;
+        g.scores[s] = Math.min(6, this.mem.step[s]);
+        g.updateHudScores();
+        if (this.mem.step[s] >= 6) this._send(s, { actionType: 'win', slot: s });
+      }
+      return;
+    }
+    if (id === 'bingo-3p' || id === 'bingo-4p') {
+      this.mem.bingo = this.mem.bingo || Object.fromEntries(this.aiSlots.map((s) => [s, {
+        nums: Array.from({ length: 25 }, (_, i) => i + 1).sort(() => Math.random() - 0.5),
+        marked: new Array(25).fill(false)
+      }]));
+      for (const s of this.aiSlots) {
+        const b = this.mem.bingo[s];
+        const idx = b.nums.findIndex((n, i) => !b.marked[i] && g.called.has(n));
+        if (idx < 0 || Math.random() >= this._by(0.3, 0.5, 0.8)) continue;
+        b.marked[idx] = true;
+        const lines = g._countLines(b.marked);
+        g.scores[s] = lines;
+        g.updateHudScores();
+        if (lines >= 2) this._send(s, { actionType: 'bingo', slot: s });
+      }
+      return;
+    }
+    if ((id === 'flash-num-3p' || id === 'flash-num-4p') && !g.visible) {
+      const now = performance.now();
+      if (!this.mem.flash) {
+        const base = this._by(6500, 4500, 3000);
+        this.mem.flash = Object.fromEntries(this.aiSlots.map((s) => [s, now + base + Math.random() * 2500]));
+      }
+      for (const s of this.aiSlots) if (now >= this.mem.flash[s]) this._send(s, { actionType: 'win', slot: s });
+      return;
+    }
     if (id === 'dash-100m-3p' || id === 'dash-100m-4p') {
       for (const s of this.aiSlots) {
         const next = Math.min(100, (g.scores[s] || 0) + (this.difficulty === 'hard' ? 9 : 5));
@@ -646,8 +806,7 @@ export class AiBotRunner {
       return;
     }
     if ((id === 'stroop-3p' || id === 'stroop-4p') && Math.random() < 0.45 && g.ink) {
-      const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-      this._send(ai, { actionType: 'ans', name: g.ink.name, slot: ai });
+      this._claim(g);
       return;
     }
     if (id === 'stop-777-3p' || id === 'stop-777-4p') {
@@ -657,7 +816,7 @@ export class AiBotRunner {
           if (g.stopped?.[s] == null) {
             const diff = this.difficulty === 'hard' ? 0.15 : 0.65;
             const rec = 7.77 + (Math.random() - 0.5) * diff * 2;
-            this._send(s, { actionType: 'stop', slot: s, elapsed: rec, diff: Math.abs(7.77 - rec), score: Math.max(0, Math.round(1000 - Math.abs(7.77 - rec) * 200)) });
+            this._send(s, { actionType: 'stop', slot: s, elapsed: rec, diff: Math.abs(7.77 - rec), score: Math.max(0, Math.round(1000 - Math.abs(7.77 - rec) * 100)) });
           }
         }
       }
@@ -674,7 +833,9 @@ export class AiBotRunner {
     if (id === 'connect4-3p' || id === 'quad-connect') {
       const turnSlot = g.players?.[g.turnIdx];
       if (this.aiSlots.includes(turnSlot)) {
-        for (let c = 0; c < g.cols; c++) if (!g.board[0][c]) { this._send(turnSlot, { actionType: 'drop', col: c, slot: turnSlot }); return; }
+        const cols = [];
+        for (let c = 0; c < g.cols; c++) if (!g.board[0][c]) cols.push(c);
+        this._send(turnSlot, { actionType: 'drop', col: cols[Math.floor(Math.random() * cols.length)], slot: turnSlot });
       }
       return;
     }
@@ -683,8 +844,7 @@ export class AiBotRunner {
       return;
     }
     if ((id === 'color-hunt-3p') && Math.random() < 0.45 && g.target) {
-      const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-      this._send(ai, { actionType: 'hit', name: g.target.name, slot: ai });
+      this._claim(g);
       return;
     }
     if (id === 'dice-3p' || id === 'dice-4p') {
@@ -692,7 +852,13 @@ export class AiBotRunner {
       return;
     }
     if (id === 'highcard-3p' || id === 'highcard-4p') {
-      for (const s of this.aiSlots) if (g.plays?.[s] == null) this._send(s, { actionType: 'card', card: [2, 5, 7, 9, 12][g.round - 1] || 7, slot: s });
+      this.mem.hands = this.mem.hands || Object.fromEntries(this.aiSlots.map((s) => [s, [2, 5, 7, 9, 12]]));
+      for (const s of this.aiSlots) {
+        if (g.plays?.[s] != null) continue;
+        const hand = this.mem.hands[s];
+        const card = hand.splice(Math.floor(Math.random() * hand.length), 1)[0];
+        if (card != null) this._send(s, { actionType: 'card', card, slot: s });
+      }
       return;
     }
     if (id === 'treasure-3p' || id === 'treasure-4p') {
@@ -716,13 +882,11 @@ export class AiBotRunner {
       return;
     }
     if ((id === 'odd-emoji-3p' || id === 'odd-emoji-4p') && Math.random() < 0.4) {
-      const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-      this._send(ai, { actionType: 'found', idx: g.oddIdx, slot: ai });
+      this._claim(g);
       return;
     }
     if ((id === 'chosung-3p' || id === 'chosung-4p') && Math.random() < 0.3) {
-      const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
-      this._send(ai, { actionType: 'ok', slot: ai });
+      this._claim(g);
       return;
     }
     if (id === 'rhythm-3p' || id === 'rhythm-4p') {
@@ -742,6 +906,12 @@ export class AiBotRunner {
         if (!g.doneMap?.[s]) this._send(s, { actionType: 'stop', slot: s, pts: this.difficulty === 'hard' ? 92 : 74 });
       }
     }
+  }
+
+  /** 먼저 맞히기 게임에서 AI 중 하나가 정답을 맞힌다. */
+  _claim(g) {
+    const ai = this.aiSlots[Math.floor(Math.random() * this.aiSlots.length)];
+    this._send(ai, { actionType: 'claim', q: g.currentQ(), slot: ai });
   }
 
   _pickOmokMove(board) {

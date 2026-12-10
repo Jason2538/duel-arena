@@ -123,8 +123,9 @@ export class OmokGame extends BaseGame {
       return;
     }
     const [r, c] = candidates[Math.floor(Math.random() * candidates.length)];
-    this._applyMove(r, c, this.turnColor);
-    this.sendGameEvent('move', { r, c, color: this.turnColor });
+    const color = this.turnColor; // 두고 나면 차례가 바뀌므로 먼저 기억해 둔다
+    this._applyMove(r, c, color);
+    this.sendGameEvent('move', { r, c, color });
     showToast('시간 초과로 자동 착수되었습니다.');
   }
 
@@ -139,7 +140,7 @@ export class OmokGame extends BaseGame {
   }
 
   _applyMove(r, c, color) {
-    if (this.board[r][c] !== EMPTY || this.finished) return;
+    if (this.finished || color !== this.turnColor || this.board[r]?.[c] !== EMPTY) return;
     this.board[r][c] = color;
     this.lastMove = [r, c];
     sound.play('place');
@@ -151,6 +152,11 @@ export class OmokGame extends BaseGame {
       this.updateHudScores();
       this.render();
       this.finishGame({ winnerSlot: color === BLACK ? 'host' : 'guest', reason: '5목 완성' });
+      return;
+    }
+    if (this.board.every((row) => row.every((v) => v !== EMPTY))) {
+      this.render();
+      this.finishGame({ reason: '둘 곳이 없어 무승부' });
       return;
     }
     this.turnColor = color === BLACK ? WHITE : BLACK;
@@ -334,6 +340,7 @@ export class Connect4Game extends BaseGame {
   }
 
   _drop(col, slot) {
+    if (slot !== this.turn || this.finished) return false;
     const val = slot === 'host' ? 1 : 2;
     let targetRow = -1;
     for (let r = this.rows - 1; r >= 0; r--) {
@@ -461,6 +468,7 @@ export class OthelloGame extends BaseGame {
   }
 
   _applyMove(r, c, slot) {
+    if (slot !== this.turn || this.finished) return false;
     const val = slot === 'host' ? 1 : 2;
     const flips = this._flipsFor(r, c, val);
     if (flips.length === 0) return false;
@@ -568,6 +576,7 @@ export class Connect6Game extends BaseGame {
   }
 
   _place(r, c, slot) {
+    if (slot !== this.turn || this.finished) return false;
     if (r < 0 || r >= 15 || c < 0 || c >= 15 || this.board[r][c] !== 0) return false;
     const val = slot === 'host' ? 1 : 2;
     this.board[r][c] = val;
@@ -577,6 +586,11 @@ export class Connect6Game extends BaseGame {
       this.updateHudScores();
       this.render();
       this.finishGame({ winnerSlot: slot, reason: '6목 완성' });
+      return true;
+    }
+    if (this.board.every((row) => row.every((v) => v !== 0))) {
+      this.render();
+      this.finishGame({ reason: '둘 곳이 없어 무승부' });
       return true;
     }
     this.stonesLeftInTurn--;
@@ -670,6 +684,7 @@ export class UltimateTTTGame extends BaseGame {
   }
 
   _move(sub, idx, slot) {
+    if (slot !== this.turn || this.finished) return false;
     if (sub < 0 || sub >= 9 || idx < 0 || idx >= 9) return false;
     if (this.activeSub !== -1 && this.activeSub !== sub) return false;
     if (this.macro[sub] !== 0 || this.mini[sub][idx] !== 0) return false;
@@ -860,23 +875,41 @@ export class MiniQuoridorGame extends BaseGame {
     return false;
   }
 
-  _movePawn(slot, r, c) {
+  /** 갈 수 있는 칸들. 바로 앞의 상대는 뛰어넘고, 그 뒤가 막혀 있으면 상대의 옆 칸으로 간다. */
+  _pawnTargets(slot) {
     const cur = this.pawns[slot];
     const opp = this.pawns[slot === 'host' ? 'guest' : 'host'];
-    const dist = Math.abs(cur.r - r) + Math.abs(cur.c - c);
-    if (dist !== 1 || this._isBlocked(cur.r, cur.c, r, c)) return false;
-    if (opp.r === r && opp.c === c) {
-      // Jump over opponent if unblocked
-      const jr = r + (r - cur.r);
-      const jc = c + (c - cur.c);
-      if (jr >= 0 && jr < 5 && jc >= 0 && jc < 5 && !this._isBlocked(r, c, jr, jc)) {
-        this.pawns[slot] = { r: jr, c: jc };
+    const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+    const out = [];
+    for (const [dr, dc] of dirs) {
+      const r = cur.r + dr, c = cur.c + dc;
+      if (this._isBlocked(cur.r, cur.c, r, c)) continue;
+      if (opp.r !== r || opp.c !== c) {
+        out.push({ r, c });
+      } else if (!this._isBlocked(r, c, r + dr, c + dc)) {
+        out.push({ r: r + dr, c: c + dc });
       } else {
-        return false;
+        for (const [sr, sc] of dirs) {
+          if (sr * dr + sc * dc !== 0) continue;
+          if (!this._isBlocked(r, c, r + sr, c + sc)) out.push({ r: r + sr, c: c + sc });
+        }
       }
-    } else {
-      this.pawns[slot] = { r, c };
     }
+    return out;
+  }
+
+  _movePawn(slot, r, c) {
+    if (slot !== this.turn || this.finished) return false;
+    const cur = this.pawns[slot];
+    const opp = this.pawns[slot === 'host' ? 'guest' : 'host'];
+    const targets = this._pawnTargets(slot);
+    let to = targets.find((t) => t.r === r && t.c === c);
+    if (!to && opp.r === r && opp.c === c) {
+      // 상대 말을 누르면 그 너머로 뛰어넘는다.
+      to = targets.find((t) => t.r === r + (r - cur.r) && t.c === c + (c - cur.c));
+    }
+    if (!to) return false;
+    this.pawns[slot] = to;
     sound.play('place');
     const goal = slot === 'host' ? 0 : 4;
     if (this.pawns[slot].r === goal) {
@@ -893,7 +926,7 @@ export class MiniQuoridorGame extends BaseGame {
   }
 
   _placeWall(slot, kind, r, c) {
-    if (this.wallsLeft[slot] <= 0) return false;
+    if (slot !== this.turn || this.finished || this.wallsLeft[slot] <= 0) return false;
     const key = `${r},${c}`;
     if (this.hWalls.has(key) || this.vWalls.has(key)) return false;
     if (kind === 'hwall') {
@@ -995,7 +1028,7 @@ export class HexGame extends BaseGame {
   }
 
   _place(r, c, slot) {
-    if (this.board[r][c] !== 0) return false;
+    if (slot !== this.turn || this.finished || this.board[r]?.[c] !== 0) return false;
     const val = slot === 'host' ? 1 : 2;
     this.board[r][c] = val;
     sound.play('place');
@@ -1111,6 +1144,7 @@ export class CheckersGame extends BaseGame {
   }
 
   _tryMove(sr, sc, r, c, slot) {
+    if (slot !== this.turn || this.finished) return false;
     if (r < 0 || r >= 8 || c < 0 || c >= 8 || this.board[r][c] !== 0) return false;
     const piece = this.board[sr][sc];
     const isHostPiece = piece === 1 || piece === 3;
@@ -1155,10 +1189,38 @@ export class CheckersGame extends BaseGame {
       this.finishGame({ winnerSlot: gCount === 0 ? 'host' : 'guest', reason: '상대 말 전멸' });
       return true;
     }
-    this.turn = slot === 'host' ? 'guest' : 'host';
+    const next = slot === 'host' ? 'guest' : 'host';
+    if (!this._hasMove(next)) {
+      this.render();
+      this.finishGame({ winnerSlot: slot, reason: '상대가 움직일 수 있는 말이 없음' });
+      return true;
+    }
+    // 잡거나 앞으로 나아가지 않고 왕만 왔다 갔다 하면 남은 말 수로 승부를 낸다.
+    this.idleMoves = captured || !isKing ? 0 : (this.idleMoves || 0) + 1;
+    if (this.idleMoves >= 40) {
+      this.render();
+      this.finishByScore(`승부가 나지 않아 남은 말로 결정 (${hCount} : ${gCount})`);
+      return true;
+    }
+    this.turn = next;
     this.setBanner(`${this.getPlayerName(this.turn)} 차례`);
     this.render();
     return true;
+  }
+
+  _hasMove(slot) {
+    const mine = slot === 'host' ? [1, 3] : [2, 4];
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+      const p = this.board[r][c];
+      if (!mine.includes(p)) continue;
+      const rows = p >= 3 ? [-1, 1] : slot === 'host' ? [-1] : [1];
+      for (const dr of rows) for (const dc of [-1, 1]) {
+        const near = this.board[r + dr]?.[c + dc];
+        if (near === 0) return true;
+        if (near && !mine.includes(near) && this.board[r + dr * 2]?.[c + dc * 2] === 0) return true;
+      }
+    }
+    return false;
   }
 
   onRemoteEvent(evt) {
@@ -1241,6 +1303,7 @@ export class DotsBoxesGame extends BaseGame {
   }
 
   _drawLine(kind, r, c, slot) {
+    if (slot !== this.turn || this.finished) return false;
     const val = slot === 'host' ? 1 : 2;
     if (kind === 'h') {
       if (this.h[r][c] !== 0) return false;
@@ -1352,6 +1415,7 @@ export class ChainReactionGame extends BaseGame {
   }
 
   _place(r, c, slot) {
+    if (slot !== this.turn || this.finished || !this.owner[r]) return false;
     const val = slot === 'host' ? 1 : 2;
     if (this.owner[r][c] !== 0 && this.owner[r][c] !== val) return false;
     this.owner[r][c] = val;

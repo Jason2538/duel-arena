@@ -84,7 +84,8 @@ export class RoomController {
     this.openGuestTabBtn?.addEventListener('click', () => {
       const url = this._getInviteUrl();
       sound.play('click');
-      window.open(url, '_blank');
+      // noopener가 없으면 새 탭이 내 열쇠(sessionStorage)까지 복사해 나와 같은 사람이 된다.
+      window.open(url, '_blank', 'noopener');
     });
 
     this.fillAiBtn?.addEventListener('click', async () => {

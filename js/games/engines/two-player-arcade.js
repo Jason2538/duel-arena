@@ -4,6 +4,7 @@
  */
 
 import { BaseGame } from '../base-game.js';
+import { SumoGame } from './sumo-core.js';
 import { randInt, shuffle } from '../../utils/rng.js';
 import { sound } from '../../utils/sound.js';
 
@@ -39,16 +40,7 @@ export class PongGame extends BaseGame {
   start() {
     this.started = true;
     this._resetRound(1, 1200);
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      this._step(dt, now);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    this.runLoop((dt, now) => this._step(dt, now));
   }
 
   _resetRound(dir, pauseMs = 1600) {
@@ -86,6 +78,9 @@ export class PongGame extends BaseGame {
         this.setBanner(`랠리 진행 중 · ${this.scores.host} : ${this.scores.guest} (5점 선승)`);
       }
     } else {
+      // 너무 빨라져 패들을 뚫고 지나가지 않도록 최고 속도를 둔다.
+      this.ball.vx = Math.max(-660, Math.min(660, this.ball.vx));
+      this.ball.vy = Math.max(-520, Math.min(520, this.ball.vy));
       this.ball.x += this.ball.vx * dt;
       this.ball.y += this.ball.vy * dt;
 
@@ -267,16 +262,9 @@ export class AirHockeyGame extends BaseGame {
   start() {
     this.started = true;
     this.setBanner('내 진영에서 드래그로 패들을 조종해 5골을 넣으세요 (드래그 전용)');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.runLoop((dt, now) => {
       if (this.isHost) this._stepHost(dt, now);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
   }
 
   _stepHost(dt, now) {
@@ -449,7 +437,8 @@ export class TugOfWarGame extends BaseGame {
     sound.play('click');
     if (!remote) this.sendGameEvent('pull', { slot });
     this.render();
-    if (this.rope <= -100 || this.rope >= 100) {
+    // 누가 이겼는지는 방장이 정한다. (동시에 당기면 화면마다 다르게 끝날 수 있음)
+    if (this.isHost && (this.rope <= -100 || this.rope >= 100)) {
       const winnerSlot = this.rope <= -100 ? 'host' : 'guest';
       this.finishGame({ winnerSlot, reason: '줄다리기 승리!' });
     }
@@ -461,156 +450,32 @@ export class TugOfWarGame extends BaseGame {
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    const pct = Math.max(0, Math.min(100, 50 + this.rope / 2));
-    const bar = document.createElement('div');
-    bar.style.height = '26px';
-    bar.style.borderRadius = '13px';
-    bar.style.background = 'linear-gradient(90deg, #0071E3 ' + pct + '%, #FF3B30 ' + pct + '%)';
-    bar.style.border = '1px solid var(--border-strong)';
-    this.panel.appendChild(bar);
-
-    const btn = document.createElement('button');
-    btn.className = 'btn btn-primary';
-    btn.style.height = '64px';
-    btn.style.fontSize = '1.15rem';
-    btn.textContent = '당기기! (Space / 클릭)';
-    this.on(btn, 'click', () => this._pull(this.mySlot));
-    this.panel.appendChild(btn);
+    if (!this.bar) {
+      // 버튼을 매번 새로 만들면 누르는 도중 사라져 안 눌리므로 한 번만 만든다.
+      this.bar = document.createElement('div');
+      this.bar.style.height = '26px';
+      this.bar.style.borderRadius = '13px';
+      this.bar.style.border = '1px solid var(--border-strong)';
+      this.panel.appendChild(this.bar);
+      const btn = document.createElement('button');
+      btn.className = 'btn btn-primary';
+      btn.style.height = '64px';
+      btn.style.fontSize = '1.15rem';
+      btn.textContent = '당기기! (Space / 클릭)';
+      this.on(btn, 'click', () => this._pull(this.mySlot));
+      this.panel.appendChild(btn);
+    }
+    const pct = Math.max(0, Math.min(100, 50 - this.rope / 2));
+    this.bar.style.background = `linear-gradient(90deg, #0071E3 ${pct}%, #FF3B30 ${pct}%)`;
   }
 }
 
 // ============================================================================
 // 30. 스모 밀어내기 (2인)
 // ============================================================================
-export class SumoPushGame extends BaseGame {
-  init() {
-    this.w = 460;
-    this.h = 460;
-    this.ringR = 190;
-    this.createCanvas(this.w, this.h);
-    this.state = {
-      host: { x: 165, y: 230, vx: 0, vy: 0 },
-      guest: { x: 295, y: 230, vx: 0, vy: 0 }
-    };
-    this.lastSync = 0;
-    this.onKey('keydown', () => {});
-    this.onKey('keyup', () => {});
-    const pad = document.createElement('div');
-    pad.className = 'touch-pad';
-    [['←', 'ArrowLeft'], ['↑', 'ArrowUp'], ['↓', 'ArrowDown'], ['→', 'ArrowRight']].forEach(([lbl, k]) => {
-      const b = document.createElement('button');
-      b.className = 'pad-btn'; b.textContent = lbl;
-      this.on(b, 'pointerdown', () => this.keysDown.add(k));
-      this.on(b, 'pointerup', () => this.keysDown.delete(k));
-      pad.appendChild(b);
-    });
-    this.stage.appendChild(pad);
-  }
-
-  start() {
-    this.started = true;
-    this.setBanner('방향키/WASD로 상대를 원형 링 밖으로 밀어내세요!');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      this._step(dt, now);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
-  }
-
-  _step(dt, now) {
-    const acc = 640 * dt;
-    const me = this.state[this.mySlot];
-    if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.vx -= acc;
-    if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.vx += acc;
-    if (this.keysDown.has('ArrowUp') || this.keysDown.has('w')) me.vy -= acc;
-    if (this.keysDown.has('ArrowDown') || this.keysDown.has('s')) me.vy += acc;
-
-    if (!this.isHost) {
-      me.x += me.vx * dt; me.y += me.vy * dt;
-      me.vx *= 0.9; me.vy *= 0.9;
-      if (now - this.lastSync > 50) {
-        this.lastSync = now;
-        this.sendRealtime({ kind: 'pos', x: me.x, y: me.y, vx: me.vx, vy: me.vy });
-      }
-      return;
-    }
-
-    for (const s of ['host', 'guest']) {
-      const p = this.state[s];
-      p.x += p.vx * dt; p.y += p.vy * dt;
-      p.vx *= 0.9; p.vy *= 0.9;
-    }
-    const a = this.state.host, b = this.state.guest;
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 44 && dist > 0.01) {
-      const nx = dx / dist, ny = dy / dist;
-      const push = (44 - dist) * 0.5;
-      a.x -= nx * push; a.y -= ny * push;
-      b.x += nx * push; b.y += ny * push;
-      const imp = 150;
-      a.vx -= nx * imp; a.vy -= ny * imp;
-      b.vx += nx * imp; b.vy += ny * imp;
-      sound.play('hit');
-    }
-
-    for (const s of ['host', 'guest']) {
-      const p = this.state[s];
-      if (Math.hypot(p.x - 230, p.y - 230) > this.ringR) {
-        const winnerSlot = s === 'host' ? 'guest' : 'host';
-        this.scores[winnerSlot] = 1;
-        this.updateHudScores();
-        this.sendGameEvent('ko', { winnerSlot });
-        this.finishGame({ winnerSlot, reason: '링 아웃!' });
-        return;
-      }
-    }
-
-    if (now - this.lastSync > 50) {
-      this.lastSync = now;
-      this.sendRealtime({ kind: 'state', state: this.state });
-    }
-  }
-
-  onRealtimeData(_from, msg) {
-    if (!msg) return;
-    if (this.isHost && msg.kind === 'pos') {
-      this.state.guest.x = msg.x; this.state.guest.y = msg.y;
-      this.state.guest.vx = msg.vx; this.state.guest.vy = msg.vy;
-    } else if (!this.isHost && msg.kind === 'state') {
-      this.state = msg.state;
-    }
-  }
-
-  onRemoteEvent(evt) {
-    if (!evt) return;
-    if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'ko') {
-      this.scores[evt.winnerSlot] = 1;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '링 아웃!' });
-    }
-  }
-
-  render() {
-    const g = this.g;
-    if (!g) return;
-    g.fillStyle = '#0F172A';
-    g.fillRect(0, 0, this.w, this.h);
-    g.fillStyle = '#1E293B';
-    g.beginPath(); g.arc(230, 230, this.ringR, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = '#F59E0B'; g.lineWidth = 4; g.stroke();
-    for (const s of ['host', 'guest']) {
-      const p = this.state[s];
-      g.fillStyle = this.getPlayerColor(s);
-      g.beginPath(); g.arc(p.x, p.y, 22, 0, Math.PI * 2); g.fill();
-    }
+export class SumoPushGame extends SumoGame {
+  get cfg() {
+    return { size: 460, ringR: 190, bodyR: 22, startR: 65, accel: 640, bump: 150, winReason: '링 아웃!' };
   }
 }
 
@@ -665,16 +530,7 @@ export class TankDuelGame extends BaseGame {
   start() {
     this.started = true;
     this.setBanner('WASD/방향키 이동 · 클릭 또는 Space로 사격 (도탄 가능)');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      this._step(dt);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    this.runLoop((dt) => this._step(dt));
     this.setInterval(() => {
       if (this.finished) return;
       const t = this.tanks[this.mySlot];
@@ -716,6 +572,7 @@ export class TankDuelGame extends BaseGame {
           this.sendGameEvent('hp', { hostHp: this.tanks.host.hp, guestHp: this.tanks.guest.hp });
           if (tgt.hp <= 0) {
             this.finishGame({ winnerSlot: b.owner, reason: '상대 탱크 격파!' });
+            return;
           }
         }
       }
@@ -790,13 +647,13 @@ export class TronSnakeGame extends BaseGame {
     this.snakes = {};
     this.players.forEach((s, i) => {
       const st = starts[i];
-      this.snakes[s] = { ...st, alive: true };
+      this.snakes[s] = { ...st, mr: st.dr, mc: st.dc, alive: true }; // mr·mc: 마지막으로 실제로 움직인 방향
       this.grid[st.r][st.c] = s;
     });
     this.createCanvas(512, 384);
     const setDir = (dr, dc) => {
       const me = this.snakes[this.mySlot];
-      if (!me || !me.alive || (me.dr === -dr && me.dc === -dc)) return;
+      if (!me || !me.alive || (me.mr === -dr && me.mc === -dc)) return;
       me.dr = dr; me.dc = dc;
       this.sendGameEvent('dir', { slot: this.mySlot, dr, dc });
     };
@@ -813,26 +670,31 @@ export class TronSnakeGame extends BaseGame {
     this.setBanner('방향키/WASD로 궤적을 피해 끝까지 생존하세요');
     this.setInterval(() => {
       if (this.finished || !this.isHost) return;
-      for (const s of this.players) {
+      // 모두 한 칸씩 동시에 움직인 다음 부딪혔는지 본다. (먼저 계산되는 사람이 유리하지 않게)
+      const moving = this.players.filter((s) => this.snakes[s].alive);
+      const heads = {};
+      for (const s of moving) {
         const sn = this.snakes[s];
-        if (!sn.alive) continue;
-        sn.r += sn.dr; sn.c += sn.dc;
-        if (sn.r < 0 || sn.r >= this.rows || sn.c < 0 || sn.c >= this.cols || this.grid[sn.r][sn.c]) {
+        sn.mr = sn.dr;
+        sn.mc = sn.dc;
+        sn.r += sn.dr;
+        sn.c += sn.dc;
+        const key = `${sn.r},${sn.c}`;
+        (heads[key] = heads[key] || []).push(s);
+      }
+      for (const s of moving) {
+        const sn = this.snakes[s];
+        if (sn.r < 0 || sn.r >= this.rows || sn.c < 0 || sn.c >= this.cols ||
+            this.grid[sn.r][sn.c] || heads[`${sn.r},${sn.c}`].length > 1) {
           sn.alive = false;
           sound.play('hit');
-        } else {
-          this.grid[sn.r][sn.c] = s;
         }
       }
-      const alive = this.players.filter((s) => this.snakes[s].alive);
+      const alive = moving.filter((s) => this.snakes[s].alive);
+      for (const s of alive) this.grid[this.snakes[s].r][this.snakes[s].c] = s;
       this.sendGameEvent('tick', { snakes: this.snakes });
       this.render();
-      if (alive.length <= 1) {
-        const winnerSlot = alive[0] || this.players[0];
-        this.scores[winnerSlot] = 1;
-        this.updateHudScores();
-        this.finishGame({ winnerSlot, reason: '트론 최후 생존!' });
-      }
+      if (alive.length <= 1) this.finishBySurvival(alive, moving, '트론 최후 생존!');
     }, 120);
     this.render();
   }
@@ -840,22 +702,17 @@ export class TronSnakeGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'dir' && this.snakes[evt.slot]) {
-      this.snakes[evt.slot].dr = evt.dr;
-      this.snakes[evt.slot].dc = evt.dc;
+      const sn = this.snakes[evt.slot];
+      if (sn.mr === -evt.dr && sn.mc === -evt.dc) return; // 제자리에서 뒤로 돌 수 없음
+      sn.dr = evt.dr;
+      sn.dc = evt.dc;
     } else if (evt.actionType === 'tick' && !this.isHost) {
       this.snakes = evt.snakes;
       for (const s of this.players) {
         const sn = this.snakes[s];
         if (sn.alive && this.grid[sn.r]?.[sn.c] === null) this.grid[sn.r][sn.c] = s;
       }
-      const alive = this.players.filter((s) => this.snakes[s].alive);
       this.render();
-      if (alive.length <= 1) {
-        const winnerSlot = alive[0] || this.players[0];
-        this.scores[winnerSlot] = 1;
-        this.updateHudScores();
-        this.finishGame({ winnerSlot, reason: '트론 최후 생존!' });
-      }
     }
   }
 
@@ -882,6 +739,8 @@ export class TronSnakeGame extends BaseGame {
 export class WhackMoleGame extends BaseGame {
   init() {
     this.moles = new Array(9).fill(0); // 0=empty, 1=normal(+1), 2=gold(+3)
+    this.wave = 0; // 몇 번째로 나온 두더지들인지
+    this.claimed = new Set(); // 내가 이미 누른 두더지
     this.timeLeft = 25;
     this.panel = document.createElement('div');
     this.panel.className = 'dom-board-panel';
@@ -898,8 +757,11 @@ export class WhackMoleGame extends BaseGame {
         const i1 = randInt(0, 8), i2 = randInt(0, 8);
         next[i1] = Math.random() < 0.22 ? 2 : 1;
         next[i2] = 1;
+        this.prevMoles = this.moles;
+        this.waveAt = performance.now();
         this.moles = next;
-        this.sendGameEvent('moles', { moles: next });
+        this.wave++;
+        this.sendGameEvent('moles', { moles: next, wave: this.wave });
         this.render();
       }, 850);
     }
@@ -908,47 +770,79 @@ export class WhackMoleGame extends BaseGame {
       this.timeLeft = Math.max(0, this.timeLeft - 1);
       this.setBanner(`남은 시간 ${this.timeLeft}초 · 두더지를 빠르게 터치하세요!`);
       if (this.timeLeft === 0) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '두더지 잡기 종료' });
+        this.finishByScore('두더지 잡기 종료');
       }
     }, 1000);
     this.render();
   }
 
-  _whack(idx, slot, remote = false) {
-    const val = this.moles[idx];
-    if (!val || this.finished) return;
-    this.moles[idx] = 0;
+  /** 내가 두더지를 눌렀다. 누가 먼저 잡았는지는 방장이 정한다. */
+  _whack(idx) {
+    if (this.finished || !this.moles[idx]) return;
+    const key = `${this.wave}_${idx}`;
+    if (this.claimed.has(key)) return;
+    this.claimed.add(key);
+    sound.play('click');
+    if (this.isHost) this._grant(idx, this.wave, this.mySlot);
+    else this.sendGameEvent('whack', { idx, wave: this.wave, slot: this.mySlot });
+  }
+
+  _grant(idx, wave, slot) {
+    // 전송이 늦은 사람을 위해, 막 들어간 두더지도 잠깐은 인정한다.
+    const late = wave === this.wave - 1 && performance.now() - this.waveAt < 350;
+    const list = wave === this.wave ? this.moles : late ? this.prevMoles : null;
+    const val = list?.[idx];
+    if (!val) return;
+    list[idx] = 0;
+    this._award(idx, wave, slot, val);
+    this.sendGameEvent('award', { idx, wave, slot, val });
+  }
+
+  _award(idx, wave, slot, val) {
     this.scores[slot] = (this.scores[slot] || 0) + (val === 2 ? 3 : 1);
     this.updateHudScores();
-    sound.play('score');
-    if (!remote) this.sendGameEvent('whack', { idx, slot });
+    if (slot === this.mySlot) sound.play('score');
+    if (wave === this.wave) this.moles[idx] = 0;
     this.render();
   }
 
   onRemoteEvent(evt) {
     if (!evt) return;
-    if (evt.actionType === 'moles') { this.moles = evt.moles; this.render(); }
-    else if (evt.actionType === 'whack') this._whack(evt.idx, evt.slot, true);
+    if (evt.actionType === 'moles') {
+      this.moles = evt.moles;
+      this.wave = evt.wave;
+      this.render();
+    } else if (evt.actionType === 'whack') {
+      if (this.isHost) this._grant(evt.idx, evt.wave, evt.slot);
+    } else if (evt.actionType === 'award') {
+      this._award(evt.idx, evt.wave, evt.slot, evt.val);
+    }
   }
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    const grid = document.createElement('div');
-    grid.style.display = 'grid';
-    grid.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
-    grid.style.gap = '10px';
-    this.moles.forEach((m, idx) => {
-      const b = document.createElement('button');
-      b.className = 'choice-btn';
-      b.style.height = '84px';
-      b.style.fontSize = '1.7rem';
-      b.textContent = m === 2 ? '🌟🐹' : m === 1 ? '🐹' : '🕳️';
-      this.on(b, 'click', () => this._whack(idx, this.mySlot));
-      grid.appendChild(b);
+    if (!this.holes) {
+      const grid = document.createElement('div');
+      grid.style.display = 'grid';
+      grid.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+      grid.style.gap = '10px';
+      this.holes = this.moles.map((_, idx) => {
+        const b = document.createElement('button');
+        b.className = 'choice-btn';
+        b.style.height = '84px';
+        b.style.fontSize = '1.7rem';
+        this.on(b, 'pointerdown', () => this._whack(idx));
+        this.on(b, 'click', () => this._whack(idx));
+        grid.appendChild(b);
+        return b;
+      });
+      this.panel.appendChild(grid);
+    }
+    this.holes.forEach((b, idx) => {
+      const m = this.moles[idx];
+      const text = m === 2 ? '🌟🐹' : m === 1 ? '🐹' : '🕳️';
+      if (b.textContent !== text) b.textContent = text;
     });
-    this.panel.appendChild(grid);
   }
 }
 
@@ -980,12 +874,8 @@ export class MeteorDodgeGame extends BaseGame {
   start() {
     this.started = true;
     this.setBanner('좌우 이동 또는 드래그로 떨어지는 운석을 피하세요!');
-    let last = performance.now();
     let spawnAcc = 0;
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.runLoop((dt) => {
       this.elapsed += dt;
       const me = this.pos[this.mySlot];
       if (this.alive[this.mySlot]) {
@@ -993,6 +883,7 @@ export class MeteorDodgeGame extends BaseGame {
         if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.x = Math.min(this.w - 18, me.x + 280 * dt);
       }
       if (this.isHost) {
+        const wasAlive = this.players.filter((s) => this.alive[s]);
         spawnAcc += dt;
         if (spawnAcc > 0.34) {
           spawnAcc = 0;
@@ -1011,18 +902,11 @@ export class MeteorDodgeGame extends BaseGame {
         }
         const aliveList = this.players.filter((s) => this.alive[s]);
         if (aliveList.length <= 1) {
-          const winnerSlot = aliveList[0] || this.players[0];
-          this.scores[winnerSlot] = Math.round(this.elapsed * 10);
-          this.updateHudScores();
-          this.sendGameEvent('end', { winnerSlot, scores: this.scores });
-          this.finishGame({ winnerSlot, reason: '운석 서바이벌 최후 생존!' });
-          return;
+          for (const s of aliveList.length ? aliveList : wasAlive) this.scores[s] = Math.round(this.elapsed * 10);
+          this.finishBySurvival(aliveList, wasAlive, '운석 서바이벌 최후 생존!');
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
       if (this.isHost) {
@@ -1046,11 +930,6 @@ export class MeteorDodgeGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'end') {
-      this.scores = evt.scores || this.scores;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '운석 서바이벌 최후 생존!' });
-    }
   }
 
   render() {
@@ -1078,6 +957,7 @@ export class ReactionDuelGame extends BaseGame {
     this.round = 1;
     this.greenAt = 0;
     this.results = {};
+    this.book = {}; // 라운드별 기록
     this.panel = document.createElement('div');
     this.panel.className = 'dom-board-panel';
     this.stage.innerHTML = '';
@@ -1091,7 +971,7 @@ export class ReactionDuelGame extends BaseGame {
 
   _startRound() {
     this.greenAt = 0;
-    this.results = {};
+    this.results = this.book[this.round] = this.book[this.round] || {};
     this.setBanner(`라운드 ${this.round}/3 · 초록불이 켜지면 즉시 클릭!`);
     this.render();
     const delay = 1400 + Math.floor(this.rng() * 2000);
@@ -1103,31 +983,33 @@ export class ReactionDuelGame extends BaseGame {
     }, delay);
   }
 
-  _record(ms, slot) {
-    if (this.results[slot] != null || this.finished) return;
-    this.results[slot] = ms;
-    if (this.players.every((s) => this.results[s] != null)) {
-      let bestSlot = this.players[0];
-      let bestMs = Infinity;
-      for (const s of this.players) {
-        if (this.results[s] < bestMs) { bestMs = this.results[s]; bestSlot = s; }
+  _record(ms, slot, round = this.round) {
+    if (this.finished) return;
+    const res = this.book[round] = this.book[round] || {};
+    if (res[slot] != null) return;
+    res[slot] = ms;
+    if (round === this.round && this.players.every((s) => res[s] != null)) {
+      // 같은 기록이면 모두 1점. 너무 일찍 눌렀으면(9999) 점수가 없다.
+      const bestMs = Math.min(...this.players.map((s) => res[s]));
+      if (bestMs < 9999) {
+        for (const s of this.players) if (res[s] === bestMs) this.scores[s] = (this.scores[s] || 0) + 1;
       }
-      this.scores[bestSlot] = (this.scores[bestSlot] || 0) + 1;
       this.updateHudScores();
       sound.play('score');
       if (this.round >= 3) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: `최고 반응 ${bestMs}ms` });
+        this.finishByScore(bestMs < 9999 ? `마지막 라운드 최고 ${bestMs}ms` : '반응속도 대결 종료');
       } else {
-        this.round++;
-        this.setTimeout(() => this._startRound(), 900);
+        this.setTimeout(() => {
+          this.round++;
+          this._startRound();
+        }, 900);
       }
     }
     this.render();
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'react') this._record(evt.ms, evt.slot);
+    if (evt?.actionType === 'react') this._record(evt.ms, evt.slot, evt.round);
   }
 
   render() {
@@ -1147,7 +1029,7 @@ export class ReactionDuelGame extends BaseGame {
       if (this.results[this.mySlot] != null || this.finished) return;
       const ms = isGreen ? Math.max(1, Math.round(performance.now() - this.greenAt)) : 9999;
       this._record(ms, this.mySlot);
-      this.sendGameEvent('react', { ms, slot: this.mySlot });
+      this.sendGameEvent('react', { ms, slot: this.mySlot, round: this.round });
     });
     this.panel.appendChild(btn);
   }
@@ -1248,17 +1130,16 @@ export class MentalMathGame extends BaseGame {
     this.render();
   }
 
-  _answer(opt, slot) {
+  currentQ() { return this.qIdx; }
+
+  applyAward(slot) {
     if (this.finished) return;
-    const q = this.questions[this.qIdx];
-    if (!q || opt !== q.ans) return;
     this.scores[slot] = (this.scores[slot] || 0) + 1;
     this.updateHudScores();
     sound.play('score');
     this.qIdx++;
     if (this.qIdx >= this.questions.length) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '암산 10문제 완료' });
+      this.finishByScore('암산 10문제 완료');
       return;
     }
     this.setBanner(`문제 ${this.qIdx + 1}/10`);
@@ -1266,7 +1147,7 @@ export class MentalMathGame extends BaseGame {
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'ans') this._answer(evt.opt, evt.slot);
+    if (evt) this.handleClaimEvent(evt);
   }
 
   render() {
@@ -1289,8 +1170,7 @@ export class MentalMathGame extends BaseGame {
       b.textContent = String(o);
       this.on(b, 'click', () => {
         if (o === q.ans) {
-          this._answer(o, this.mySlot);
-          this.sendGameEvent('ans', { opt: o, slot: this.mySlot });
+          this.claimPoint(this.qIdx);
         } else {
           sound.play('hit');
         }
@@ -1323,7 +1203,9 @@ export class PenaltyShootoutGame extends BaseGame {
 
   _updateBanner() {
     const role = this.kicker === this.mySlot ? '키커 (슛 방향 선택)' : '골키퍼 (방어 방향 선택)';
-    this.setBanner(`라운드 ${this.round}/5 · ${role}`);
+    this.setBanner(this.round > 10
+      ? `연장 ${Math.ceil((this.round - 10) / 2)}번째 · ${role}`
+      : `${Math.ceil(this.round / 2)}/5번째 슛 · ${role}`);
   }
 
   _pick(dir, slot) {
@@ -1339,7 +1221,8 @@ export class PenaltyShootoutGame extends BaseGame {
         sound.play('hit');
       }
       this.updateHudScores();
-      if (this.round >= 5 && this.scores.host !== this.scores.guest) {
+      // 두 사람이 똑같은 횟수만큼 찬 다음에만 승부를 낸다.
+      if (this.round >= 10 && this.round % 2 === 0 && this.scores.host !== this.scores.guest) {
         this.finishGame({ winnerSlot: this.scores.host > this.scores.guest ? 'host' : 'guest', reason: `승부차기 ${this.scores.host}:${this.scores.guest}` });
         return;
       }
@@ -1408,6 +1291,7 @@ export class WindArcheryGame extends BaseGame {
   }
 
   _shoot(hitX, slot) {
+    if (slot !== this.turn || this.finished) return;
     const dist = Math.abs(hitX);
     const pts = Math.max(0, Math.round(10 - dist / 14));
     this.scores[slot] += pts;
@@ -1481,11 +1365,13 @@ export class BrickBreakerGame extends BaseGame {
   start() {
     this.started = true;
     this.setBanner('마우스/터치로 패들을 움직여 벽돌 32개를 먼저 모두 깨세요!');
-    const loop = () => {
-      if (this.finished) return;
+    // 모니터 주사율이 달라도 공의 빠르기가 같도록 1초에 60번 계산한다.
+    this.runLoop(() => {
+      this.ball.vx = Math.max(-6, Math.min(6, this.ball.vx));
       this.ball.x += this.ball.vx;
       this.ball.y += this.ball.vy;
-      if (this.ball.x < 8 || this.ball.x > this.w - 8) this.ball.vx *= -1;
+      if (this.ball.x < 8) this.ball.vx = Math.abs(this.ball.vx);
+      if (this.ball.x > this.w - 8) this.ball.vx = -Math.abs(this.ball.vx);
       if (this.ball.y < 8) this.ball.vy = Math.abs(this.ball.vy);
       if (this.ball.y >= this.h - 26 && Math.abs(this.ball.x - this.padX) < 46) {
         this.ball.vy = -Math.abs(this.ball.vy);
@@ -1510,10 +1396,7 @@ export class BrickBreakerGame extends BaseGame {
           }
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
   }
 
   onRemoteEvent(evt) {
@@ -1603,8 +1486,7 @@ export class SpeedDartsGame extends BaseGame {
 
   _checkAllDone() {
     if (this.players.every((s) => this.done[s])) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '다트 5발 합산 종료' });
+      this.finishByScore('다트 5발 합산 종료');
     }
   }
 

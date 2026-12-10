@@ -32,7 +32,7 @@ var FAIL_PREFIX = 'DUEL_FAIL_';
 var MIN_MATCH_MS = 4000; // 시작 요청 뒤 이 시간이 지나야 정식 경기로 인정
 var RATED_PAIR_DAILY_LIMIT = 10; // 같은 회원끼리 하루에 랭킹에 반영되는 최대 경기 수
 var ROOM_PHASES = ['lobby', 'countdown', 'playing', 'result'];
-var CLIENT_EVENT_TYPES = ['chat', 'emote', 'game_evt', 'rt_delta', 'rematch_vote', 'start_match', 'phase_change', 'round_result'];
+var CLIENT_EVENT_TYPES = ['chat', 'emote', 'game_evt', 'rt_delta', 'rematch_vote', 'start_match', 'phase_change', 'round_result', 'match_leave'];
 var HOST_ONLY_EVENT_TYPES = ['start_match', 'phase_change', 'round_result'];
 var DB_FOLDER_NAME = 'DUEL_ARENA_DB';
 var DB_FOLDER_PROP = 'DUEL_DB_FOLDER_ID';
@@ -40,7 +40,10 @@ var DB_CACHE_PREFIX = 'DUEL_DB_TBL_';
 var CACHE_TTL_SEC = 21600; // 6 hours
 var DB_CACHE_TTL_SEC = 300; // 5 minutes
 var GHOST_TIMEOUT_MS = 25000;
-var QM_STALE_MS = 30000;
+var QM_STALE_MS = 8000; // 매칭 화면을 벗어난 사람과 짝지어지지 않도록 짧게
+var GAME_GHOST_TIMEOUT_MS = 30000; // 경기 중 이 시간 동안 소식이 없으면 나간 것으로 처리
+var ROOM_MAX_CHARS = 80000; // 캐시 저장 한도(100KB)를 넘지 않도록 오래된 기록을 정리하는 기준
+var EVENT_BATCH_MAX = 30;
 var CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 var SLOTS_BY_MAX = {
@@ -100,6 +103,8 @@ function doPost(e) {
         return jsonOut(withLock(function () { return handlePushEvent(body); }));
       case 'quick_match':
         return jsonOut(withLock(function () { return handleQuickMatch(body); }));
+      case 'quick_cancel':
+        return jsonOut(withLock(function () { return handleQuickCancel(body); }));
       case 'rtc_signal':
         return jsonOut(withLock(function () { return handleRtcSignal(body); }));
       case 'auth_register':
@@ -622,7 +627,7 @@ function countRatedToday(matches, pairKey, now) {
  * 랭킹은 서로 다른 로그인 회원이 2명 이상 참여한 경기만 반영한다.
  * (비회원 상대나 같은 계정 두 개로 점수를 쌓는 것을 막음. 경기 기록 자체는 남긴다.)
  */
-function recordMatchStats(room, winnerSlot, reason) {
+function recordMatchStats(room, winners, reason) {
   var players = room.players || {};
   var slots = Object.keys(players);
   var userIds = [];
@@ -656,8 +661,8 @@ function recordMatchStats(room, winnerSlot, reason) {
     var s = slots[k];
     var p = players[s];
     if (!p) continue;
-    var isWin = Boolean(winnerSlot && s === winnerSlot);
-    var isDraw = !winnerSlot;
+    var isWin = winners.indexOf(s) !== -1;
+    var isDraw = winners.length === 0;
     participants.push({
       slot: s,
       userId: p.userId || null,
@@ -695,8 +700,8 @@ function recordMatchStats(room, winnerSlot, reason) {
     code: room.code,
     maxPlayers: room.maxPlayers,
     gameId: room.settings ? room.settings.gameId : 'omok',
-    winnerSlot: winnerSlot || null,
-    winnerName: (winnerSlot && players[winnerSlot]) ? players[winnerSlot].nickname : null,
+    winnerSlot: winners[0] || null,
+    winnerName: winners.map(function (w) { return players[w] ? players[w].nickname : w; }).join(', ') || null,
     reason: String(reason || '').slice(0, 80),
     rated: rated,
     pairKey: rated ? pairKey : null,
@@ -1076,7 +1081,23 @@ function getRoom(code) {
 function saveRoom(room) {
   room.updatedAt = Date.now();
   room.version = (room.version || 0) + 1;
+  trimRoom(room);
   saveJson(ROOM_PREFIX + room.code, room);
+}
+
+/** 방 자료가 너무 커지면 저장이 조용히 실패해 게임이 멈추므로, 오래된 기록부터 덜어 낸다. */
+function trimRoom(room) {
+  while (JSON.stringify(room).length > ROOM_MAX_CHARS) {
+    if (room.rtcSignals && room.rtcSignals.length > 0) {
+      room.rtcSignals = room.rtcSignals.slice(Math.ceil(room.rtcSignals.length / 2));
+    } else if (room.rt && Object.keys(room.rt).length > 0) {
+      room.rt = {};
+    } else if (room.events && room.events.length > 0) {
+      room.events = room.events.slice(Math.ceil(room.events.length / 2));
+    } else {
+      return;
+    }
+  }
 }
 
 function normalizeCode(code) {
@@ -1167,18 +1188,19 @@ function sanitizeRoomForClient(room) {
   };
 }
 
+function isInMatch(room) {
+  return room.phase === 'playing' || room.phase === 'countdown';
+}
+
 function pruneGhosts(room, now) {
-  if (room.phase === 'playing' || room.phase === 'countdown') {
-    return false;
-  }
   var changed = false;
   var slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
   for (var i = 0; i < slots.length; i++) {
     var slot = slots[i];
     var p = room.players[slot];
-    if (p && (now - p.lastSeen > GHOST_TIMEOUT_MS)) {
-      delete room.players[slot];
-      if (room.rematchVotes) delete room.rematchVotes[slot];
+    var limit = isInMatch(room) ? GAME_GHOST_TIMEOUT_MS : GHOST_TIMEOUT_MS;
+    if (p && (now - p.lastSeen > limit)) {
+      removePlayer(room, slot, now);
       changed = true;
     }
   }
@@ -1187,6 +1209,63 @@ function pruneGhosts(room, now) {
     changed = true;
   }
   return changed;
+}
+
+/** 참가자를 방에서 뺀다. 경기 중이었다면 경기도 함께 끝낸다. */
+function removePlayer(room, slot, now) {
+  if (!room.players[slot]) return;
+  var nickname = room.players[slot].nickname;
+  if (isInMatch(room)) abortMatch(room, slot, now, true);
+  delete room.players[slot];
+  if (room.rematchVotes) delete room.rematchVotes[slot];
+  // 나간 사람의 누적 승수와 연승은 다음에 그 자리에 앉는 사람에게 넘어가지 않는다.
+  if (room.seriesScores) delete room.seriesScores[slot];
+  if (room.streak && room.streak.slot === slot) room.streak = { slot: null, count: 0 };
+  appendRoomEvent(room, slot, 'player_left', { slot: slot, nickname: nickname });
+}
+
+function addSeriesWins(room, winners) {
+  for (var i = 0; i < winners.length; i++) {
+    room.seriesScores[winners[i]] = (room.seriesScores[winners[i]] || 0) + 1;
+  }
+  if (winners.length === 1) {
+    if (room.streak && room.streak.slot === winners[0]) room.streak.count += 1;
+    else room.streak = { slot: winners[0], count: 1 };
+  } else if (winners.length > 1) {
+    room.streak = { slot: null, count: 0 };
+  }
+}
+
+/**
+ * 경기 중에 누가 나가거나 기권했을 때 경기를 끝낸다.
+ * 2인 경기는 남은 사람이 이기고, 3·4인 경기는 승자 없이 끝난다.
+ */
+function abortMatch(room, leaverSlot, now, gone) {
+  var winnerSlot = null;
+  if (room.maxPlayers === 2) {
+    var other = leaverSlot === 'host' ? 'guest' : 'host';
+    if (room.players[other]) winnerSlot = other;
+  }
+  var startedAt = room.matchStartedAt || 0;
+  room.matchStartedAt = 0;
+  if (winnerSlot && startedAt) {
+    addSeriesWins(room, [winnerSlot]);
+    if (now - startedAt >= MIN_MATCH_MS) {
+      try { recordMatchStats(room, [winnerSlot], '상대 기권'); } catch (e) {}
+    }
+  }
+  room.phase = 'lobby';
+  room.rematchVotes = {};
+  var slots = Object.keys(room.players);
+  for (var i = 0; i < slots.length; i++) {
+    room.players[slots[i]].ready = slots[i] === 'host';
+  }
+  appendRoomEvent(room, leaverSlot, 'match_aborted', {
+    leftSlot: leaverSlot,
+    nickname: room.players[leaverSlot] ? room.players[leaverSlot].nickname : '',
+    winnerSlot: winnerSlot,
+    gone: Boolean(gone)
+  });
 }
 
 function promoteHostIfNeeded(room) {
@@ -1448,11 +1527,8 @@ function handleLeaveRoom(body) {
   if (!room) return { ok: true, serverTime: Date.now() };
   var slot = findSlot(room, body);
   if (!slot) return { ok: true, serverTime: Date.now() };
-  if (room.players[slot]) {
-    delete room.players[slot];
-    if (room.rematchVotes) delete room.rematchVotes[slot];
-    appendRoomEvent(room, slot, 'player_left', { slot: slot });
-  }
+  deleteJson(QM_MATCH_PREFIX + String(body.clientId));
+  removePlayer(room, slot, Date.now());
   if (Object.keys(room.players).length === 0) {
     deleteJson(ROOM_PREFIX + code);
     trackActiveRoom(code, false);
@@ -1497,12 +1573,41 @@ function handlePushEvent(body) {
   if (HOST_ONLY_EVENT_TYPES.indexOf(type) !== -1 && fromSlot !== 'host') {
     return { ok: false, error: 'FORBIDDEN', message: '방장만 할 수 있습니다.' };
   }
+  var winners = [];
+  if (type === 'round_result') {
+    winners = Array.isArray(payload.winnerSlots) ? payload.winnerSlots.map(String)
+      : payload.winnerSlot ? [String(payload.winnerSlot)] : [];
+    winners = winners.filter(function (w, idx) { return winners.indexOf(w) === idx; });
+  }
   if ((payload.phase && ROOM_PHASES.indexOf(String(payload.phase)) === -1) ||
-      (type === 'round_result' && payload.winnerSlot && !room.players[String(payload.winnerSlot)])) {
+      winners.some(function (w) { return !room.players[w]; })) {
     return { ok: false, error: 'INVALID_EVENT', message: '허용되지 않는 요청입니다.' };
   }
 
   room.players[fromSlot].lastSeen = now;
+
+  // 실시간 위치 정보는 마지막 것만 있으면 되므로 사건 기록에 쌓지 않는다.
+  if (type === 'rt_delta') {
+    room.rt = room.rt || {};
+    room.rtSeq = (room.rtSeq || 0) + 1;
+    room.rt[fromSlot] = { n: room.rtSeq, payload: payload };
+    saveRoom(room);
+    return { ok: true, seq: room.seq, room: sanitizeRoomForClient(room), mySlot: fromSlot, serverTime: now };
+  }
+
+  // 경기 도중 기권하거나, 방장이 경기 중에 대기실로 돌아가면 기권으로 처리한다.
+  var leavingMatch = type === 'match_leave' || (type === 'phase_change' && payload.phase === 'lobby' && isInMatch(room));
+  if (leavingMatch) {
+    if (isInMatch(room)) {
+      abortMatch(room, fromSlot, now, false);
+      saveRoom(room);
+    }
+    return { ok: true, seq: room.seq, room: sanitizeRoomForClient(room), mySlot: fromSlot, serverTime: now };
+  }
+  // 이미 끝난 경기에서 뒤늦게 도착한 '경기 중' 알림은 무시한다.
+  if (type === 'phase_change' && payload.phase === 'playing' && !isInMatch(room)) {
+    return { ok: true, seq: room.seq, room: sanitizeRoomForClient(room), mySlot: fromSlot, serverTime: now };
+  }
 
   if (type === 'phase_change' && payload.phase) {
     room.phase = String(payload.phase);
@@ -1522,35 +1627,42 @@ function handlePushEvent(body) {
     room.matchStartedAt = now;
     room.phase = 'countdown';
     room.rematchVotes = {};
+    room.rt = {};
   }
 
   if (type === 'round_result' && payload) {
-    if (payload.winnerSlot) {
-      room.seriesScores[payload.winnerSlot] = (room.seriesScores[payload.winnerSlot] || 0) + 1;
-      if (room.streak && room.streak.slot === payload.winnerSlot) {
-        room.streak.count += 1;
-      } else {
-        room.streak = { slot: payload.winnerSlot, count: 1 };
-      }
+    // 시작되지 않았거나 이미 끝난 경기의 결과는 반영하지 않는다.
+    if (!room.matchStartedAt) {
+      return { ok: true, seq: room.seq, room: sanitizeRoomForClient(room), mySlot: fromSlot, serverTime: now };
     }
+    addSeriesWins(room, winners);
     room.phase = payload.phase ? String(payload.phase) : 'result';
     // 실제로 시작된 경기만, 한 경기에 한 번만 기록한다.
     var startedAt = room.matchStartedAt || 0;
     room.matchStartedAt = 0;
     if (startedAt && now - startedAt >= MIN_MATCH_MS) {
       try {
-        recordMatchStats(room, payload.winnerSlot || null, payload.reason || '');
+        recordMatchStats(room, winners, payload.reason || '');
       } catch (e) {}
     }
   }
 
-  var evt = appendRoomEvent(room, fromSlot, type, payload);
+  var evt;
+  if (type === 'game_evt' && Array.isArray(payload.batch)) {
+    var batch = payload.batch.slice(0, EVENT_BATCH_MAX);
+    evt = { seq: room.seq };
+    for (var b = 0; b < batch.length; b++) {
+      evt = appendRoomEvent(room, fromSlot, type, batch[b]);
+    }
+  } else {
+    evt = appendRoomEvent(room, fromSlot, type, payload);
+  }
 
   if (type === 'rematch_vote') {
     room.rematchVotes = room.rematchVotes || {};
     room.rematchVotes[fromSlot] = true;
     var activeSlots = Object.keys(room.players);
-    var allVoted = activeSlots.length > 0 && activeSlots.every(function (s) {
+    var allVoted = activeSlots.length === room.maxPlayers && activeSlots.every(function (s) {
       return Boolean(room.rematchVotes[s]);
     });
     if (allVoted) {
@@ -1602,6 +1714,7 @@ function handlePollEvents(body) {
   return {
     ok: true,
     events: events,
+    rt: room.rt || {},
     rtcSignals: signals,
     room: sanitizeRoomForClient(room),
     mySlot: mySlot,
@@ -1622,17 +1735,19 @@ function handleQuickMatch(body) {
 
   var existingMatch = loadJson(QM_MATCH_PREFIX + clientId);
   if (existingMatch) {
-    deleteJson(QM_MATCH_PREFIX + clientId);
+    // 같은 요청이 겹쳐 와도 이미 잡힌 방을 그대로 알려 준다. (다시 줄 세우면 다른 사람과 또 매칭됨)
     var existingRoom = getRoom(existingMatch.code);
-    if (existingRoom) {
+    var seat = existingRoom ? findSlot(existingRoom, body) : null;
+    if (seat) {
       return {
         ok: true,
         matched: true,
-        slot: existingMatch.slot,
+        slot: seat,
         room: sanitizeRoomForClient(existingRoom),
         serverTime: now
       };
     }
+    deleteJson(QM_MATCH_PREFIX + clientId);
   }
 
   var queue = loadJson(QM_KEY) || [];
@@ -1664,11 +1779,8 @@ function handleQuickMatch(body) {
     });
     saveRoom(room);
 
-    saveJson(QM_MATCH_PREFIX + partner.clientId, {
-      code: room.code,
-      slot: 'host',
-      ts: now
-    });
+    saveJson(QM_MATCH_PREFIX + partner.clientId, { code: room.code, ts: now });
+    saveJson(QM_MATCH_PREFIX + clientId, { code: room.code, ts: now });
 
     return {
       ok: true,
@@ -1687,6 +1799,20 @@ function handleQuickMatch(body) {
     waiting: true,
     serverTime: now
   };
+}
+
+/** 빠른 매칭 취소: 대기열에서 빼고, 그 사이 잡힌 방이 있으면 그 방에서도 나간다. */
+function handleQuickCancel(body) {
+  var clientId = String(body.clientId || '');
+  if (!clientId) return { ok: false, error: 'INVALID_CLIENT', message: '클라이언트 ID가 필요합니다.' };
+  var queue = loadJson(QM_KEY) || [];
+  saveJson(QM_KEY, queue.filter(function (q) { return q.clientId !== clientId; }));
+  var match = loadJson(QM_MATCH_PREFIX + clientId);
+  if (match) {
+    deleteJson(QM_MATCH_PREFIX + clientId);
+    handleLeaveRoom({ code: match.code, clientId: clientId });
+  }
+  return { ok: true, serverTime: Date.now() };
 }
 
 function handleRtcSignal(body) {

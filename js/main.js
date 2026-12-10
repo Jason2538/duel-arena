@@ -66,6 +66,7 @@ async function boot() {
       switchView('#view-room');
       if (network.room) roomCtrl.renderRoom(network.room);
     },
+    onEnterGame: () => switchView('#view-game'),
     onExitAi: () => {
       switchView('#view-lobby');
       qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'lobby'));
@@ -152,6 +153,7 @@ async function boot() {
     network,
     onLeave: () => {
       gameShell.cleanup();
+      gameShell.matchState = null;
       roomCtrl.clearChat();
       switchView('#view-lobby');
     },
@@ -189,8 +191,20 @@ async function boot() {
     }
   });
 
+  // 연결이 오래 끊겨 자리가 비워졌다가 다시 들어온 경우: 하던 경기는 이미 끝났으므로 대기실로
+  network.addEventListener('rejoined', () => {
+    if (!gameShell.matchState) return;
+    gameShell.cleanup();
+    gameShell.matchState = null;
+    qs('#result-modal')?.classList.add('hidden');
+    switchView('#view-room');
+    roomCtrl.renderRoom(network.room);
+    showToast('연결이 끊겨 경기가 끝났습니다. 대기실로 돌아왔어요.');
+  });
+
   network.addEventListener('kicked', (e) => {
     gameShell.cleanup();
+    gameShell.matchState = null;
     qs('#result-modal')?.classList.add('hidden');
     roomCtrl.clearChat();
     switchView('#view-lobby');

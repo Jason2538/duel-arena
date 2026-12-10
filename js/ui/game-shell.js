@@ -17,16 +17,21 @@ const SLOTS_BY_MAX = {
 };
 
 export class GameShellController {
-  constructor({ network, onBackToRoom, onExitAi }) {
+  constructor({ network, onBackToRoom, onExitAi, onEnterGame }) {
     this.network = network;
     this.onBackToRoom = onBackToRoom;
     this.onExitAi = onExitAi;
+    this.onEnterGame = onEnterGame;
 
     this.activeGame = null;
     this.aiRunner = null;
     this.aiSession = null; // { gameId, difficulty, wins, losses }
     this.countdownTimer = null;
     this.matchState = null;
+    this.waitTimer = null; // 게스트가 방장의 결과를 기다리는 시간
+    this.nextRoundTimer = null;
+    this.stashedEvents = []; // 아직 시작하지 않은 라운드로 온 사건
+    this._exitArmedAt = 0;
 
     this.hudNameEl = qs('#hud-game-name');
     this.hudSeriesEl = qs('#hud-series-info');
@@ -51,32 +56,30 @@ export class GameShellController {
 
   _bindEvents() {
     this.exitBtn?.addEventListener('click', () => {
-      const wasAi = Boolean(this.aiSession);
-      this.cleanup();
-      if (wasAi) {
-        this.aiSession = null;
-        if (this.onExitAi) this.onExitAi();
+      if (this.aiSession) {
+        this._exitAi();
         return;
       }
-      if (this.network.slot === 'host') {
-        this.network.sendEvent('phase_change', { phase: 'lobby' });
+      if (this.matchState && !this.matchState.over) {
+        // 경기 도중 나가면 기권이므로 한 번 더 눌러야 나간다.
+        if (Date.now() - this._exitArmedAt > 4000) {
+          this._exitArmedAt = Date.now();
+          showToast(this.network.room?.maxPlayers === 2
+            ? '지금 나가면 기권패예요. 나가려면 한 번 더 누르세요.'
+            : '지금 나가면 경기가 끝나요. 나가려면 한 번 더 누르세요.');
+          return;
+        }
+        this._exitArmedAt = 0;
+        this.network.sendEvent('match_leave', {});
+        this._exitMatch(false);
+        return;
       }
-      this.onBackToRoom();
+      this._exitMatch(true);
     });
 
     this.backToRoomBtn?.addEventListener('click', () => {
-      this.resultModal?.classList.add('hidden');
-      const wasAi = Boolean(this.aiSession);
-      this.cleanup();
-      if (wasAi) {
-        this.aiSession = null;
-        if (this.onExitAi) this.onExitAi();
-        return;
-      }
-      if (this.network.slot === 'host') {
-        this.network.sendEvent('phase_change', { phase: 'lobby' });
-      }
-      this.onBackToRoom();
+      if (this.aiSession) this._exitAi();
+      else this._exitMatch(true);
     });
 
     this.rematchBtn?.addEventListener('click', async () => {
@@ -87,8 +90,26 @@ export class GameShellController {
         return;
       }
       this.rematchBtn.disabled = true;
-      await this.network.voteRematch();
+      const res = await this.network.voteRematch();
+      if (!res?.ok) this.rematchBtn.disabled = false;
     });
+  }
+
+  _exitAi() {
+    this.resultModal?.classList.add('hidden');
+    this.cleanup();
+    this.aiSession = null;
+    if (this.onExitAi) this.onExitAi();
+  }
+
+  _exitMatch(tellOthers) {
+    this.resultModal?.classList.add('hidden');
+    this.cleanup();
+    this.matchState = null;
+    if (tellOthers && this.network.slot === 'host') {
+      this.network.sendEvent('phase_change', { phase: 'lobby' });
+    }
+    this.onBackToRoom();
   }
 
   // =========================================================================
@@ -137,11 +158,15 @@ export class GameShellController {
       room: fakeRoom,
       mySlot: 'host',
       players: slots,
+      aiSlots: slots.filter((k) => k !== 'host'),
       seed: `AI_${meta.id}_${Date.now()}`,
       onScoresUpdate: (scores) => this._renderFakeHudScores(fakeRoom, scores),
-      sendGameEvent: () => {},
+      // 내가 한 행동을 AI에게도 알려 준다. (해전·숫자야구처럼 상대의 대답이 필요한 게임)
+      sendGameEvent: (payload) => this.aiRunner?.onPlayerEvent(payload),
       sendRealtime: () => {},
-      onFinish: (res) => this._handleAiFinish(fakeRoom, meta, res)
+      onFinish: (res) => {
+        if (this.activeGame === game) this._handleAiFinish(fakeRoom, meta, res);
+      }
     });
 
     this.activeGame = game;
@@ -189,13 +214,14 @@ export class GameShellController {
     });
   }
 
-  async _handleAiFinish(fakeRoom, meta, { winnerSlot, reason }) {
+  async _handleAiFinish(fakeRoom, meta, { winnerSlots, reason }) {
     if (this.aiRunner) {
       this.aiRunner.stop();
       this.aiRunner = null;
     }
-    const won = winnerSlot === 'host';
-    const draw = !winnerSlot;
+    const game = this.activeGame;
+    const won = winnerSlots.includes('host');
+    const draw = winnerSlots.length === 0;
     if (won) {
       this.aiSession.wins++;
       sound.play('win');
@@ -211,6 +237,7 @@ export class GameShellController {
       draw,
       reason: `AI 학습 (${this.aiSession.difficulty}) · ${reason || '종료'}`
     }).catch(() => {});
+    if (this.activeGame !== game || !this.aiSession) return; // 그 사이 나갔음
 
     if (this.resultTitleEl) {
       this.resultTitleEl.textContent = won ? 'AI 학습 승리!' : draw ? '무승부!' : 'AI 승리 — 다시 도전해 보세요!';
@@ -246,6 +273,8 @@ export class GameShellController {
     this.aiSession = null;
     const room = this.network.room;
     if (!room) return;
+    this.cleanup();
+    this._exitArmedAt = 0;
     if (this.exitBtn) this.exitBtn.textContent = '대기실로';
     if (this.backToRoomBtn) this.backToRoomBtn.textContent = '대기실로 복귀';
     if (this.rematchBtn) this.rematchBtn.textContent = '재대결 (누적 점수 유지)';
@@ -262,23 +291,30 @@ export class GameShellController {
       roundIdx: 0,
       matchWins: {},
       baseSeed: seed || `${room.code}_${Date.now()}`,
-      suddenDeath: false
+      suddenDeath: false,
+      roundEnded: false,
+      over: false
     };
+    this.stashedEvents = this.stashedEvents.filter((e) => e.payload?._m === this.matchState.baseSeed);
     const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
     for (const s of slots) this.matchState.matchWins[s] = 0;
 
     this.resultModal?.classList.add('hidden');
+    if (medleyGames.some((id) => GAME_BY_ID.get(id) && GAME_BY_ID.get(id).category !== 'turn')) {
+      this.network.startRtcSession(this.matchState.baseSeed, (fromSlot, msg) => this._onRealtime(fromSlot, msg));
+    }
     this._launchRound(startAt);
   }
 
   _launchRound(startAt) {
-    this.cleanup();
+    this._cleanupGame();
     const room = this.network.room;
     if (!room || !this.matchState) return;
     const ms = this.matchState;
+    ms.roundEnded = false;
     const gameId = ms.format === 'medley'
       ? ms.medleyGames[ms.roundIdx % ms.medleyGames.length]
-      : (room.settings?.gameId || 'omok');
+      : ms.medleyGames[0];
     const meta = GAME_BY_ID.get(gameId);
     const slots = (SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest']).filter((s) => room.players?.[s]);
 
@@ -301,24 +337,19 @@ export class GameShellController {
       room,
       mySlot: this.network.slot,
       players: slots,
+      aiSlots: [],
       seed: `${ms.baseSeed}_r${ms.roundIdx}`,
       onScoresUpdate: (scores) => this._renderHudScores(scores),
-      sendGameEvent: (payload) => this.network.sendEvent('game_evt', payload),
-      sendRealtime: (payload) => this.network.sendRealtime(payload),
-      onFinish: (res) => this._handleGameFinish(res)
+      sendGameEvent: (payload) => this._sendGameEvent(payload),
+      sendRealtime: (payload) => this.network.sendRealtime({ ...payload, _r: ms.roundIdx }),
+      onFinish: (res) => {
+        if (this.activeGame === game) this._handleGameFinish(res);
+      }
     });
 
     this.activeGame = game;
     this.network.setActiveMode(true);
     game.init();
-
-    if (meta?.category === 'arcade') {
-      this.network.startRtcSession((fromSlot, msg) => {
-        if (this.activeGame && !this.activeGame.finished) {
-          this.activeGame.onRealtimeData(fromSlot, msg);
-        }
-      });
-    }
 
     this._runCountdown(startAt, () => {
       if (this.activeGame === game && !game.finished) {
@@ -326,7 +357,12 @@ export class GameShellController {
           this.network.sendEvent('phase_change', { phase: 'playing' });
         }
         sound.play('start');
+        this.network.beginRound();
         game.start();
+        // 카운트다운 동안 먼저 도착한 상대의 행동을 이제 적용한다.
+        const mine = this.stashedEvents;
+        this.stashedEvents = [];
+        for (const evt of mine) this._onGameEvent(evt);
       }
     });
   }
@@ -374,83 +410,169 @@ export class GameShellController {
     });
   }
 
-  _handleGameFinish({ winnerSlot, reason }) {
+  /** 게임 사건에 '어느 경기 몇 번째 라운드인지'를 붙여 보낸다. */
+  _sendGameEvent(payload) {
+    const ms = this.matchState;
+    if (!ms) return;
+    this.network.sendGameEvent({ ...payload, _m: ms.baseSeed, _r: ms.roundIdx });
+  }
+
+  _onRealtime(fromSlot, msg) {
+    const game = this.activeGame;
+    if (!game || game.finished || !game.started || this.aiSession) return;
+    if (msg?._r != null && msg._r !== this.matchState?.roundIdx) return;
+    game.onRealtimeData(fromSlot, msg);
+  }
+
+  _onGameEvent(evt) {
+    const p = evt.payload;
+    const ms = this.matchState;
+    if (!p) return;
+    const sameRound = ms && p._m === ms.baseSeed && p._r === ms.roundIdx;
+    if (!sameRound) {
+      // 지난 라운드에서 늦게 온 것은 버리고, 앞으로 할 라운드의 것은 보관한다.
+      if (ms && p._m === ms.baseSeed && p._r < ms.roundIdx) return;
+      this._stash(evt);
+      return;
+    }
+    if (p.actionType === '__end') {
+      if (evt.fromSlot === 'host') this._endRound(p);
+      return;
+    }
+    // 남의 이름으로 보낸 행동은 무시한다.
+    if (p.slot && p.slot !== evt.fromSlot && evt.fromSlot !== 'host') return;
+    const game = this.activeGame;
+    if (!game || ms.roundEnded) return;
+    if (!game.started) {
+      this._stash(evt);
+      return;
+    }
+    if (game.finished) return;
+    if (p.actionType === '__claim') {
+      // 게스트 쪽에서는 이미 끝났는데 방장 쪽에서는 아직인 경우: 게스트의 결과를 따른다.
+      game.finished = true;
+      this._handleGameFinish(p);
+      return;
+    }
+    game.onRemoteEvent({ ...p, fromSlot: evt.fromSlot });
+  }
+
+  _stash(evt) {
+    this.stashedEvents.push(evt);
+    if (this.stashedEvents.length > 200) this.stashedEvents.shift();
+  }
+
+  /** 내 화면에서 게임이 끝남. 결과는 방장이 정해서 모두에게 알린다. (사람마다 승자가 다르게 보이는 일 방지) */
+  _handleGameFinish({ winnerSlots = [], reason = '', scores = {} }) {
+    const ms = this.matchState;
+    if (!ms || ms.roundEnded) return;
+    const result = { winnerSlots, reason, scores };
+    if (this.network.slot === 'host') {
+      result.nextStartAt = this.network.getServerNow() + 4200;
+      this._sendGameEvent({ actionType: '__end', ...result });
+      this._endRound(result);
+      return;
+    }
+    if (this.bannerEl) this.bannerEl.textContent = '결과를 확인하고 있어요...';
+    clearTimeout(this.waitTimer);
+    this.waitTimer = setTimeout(() => {
+      this._sendGameEvent({ actionType: '__claim', ...result });
+      this.waitTimer = setTimeout(() => this._endRound({ ...result, nextStartAt: this.network.getServerNow() + 4200 }), 8000);
+    }, 4000);
+  }
+
+  _endRound({ winnerSlots = [], reason = '', scores = null, nextStartAt = 0 }) {
     const ms = this.matchState;
     const room = this.network.room;
-    if (!ms || !room) return;
-
-    if (winnerSlot) {
-      ms.matchWins[winnerSlot] = (ms.matchWins[winnerSlot] || 0) + 1;
+    if (!ms || !room || ms.roundEnded) return;
+    ms.roundEnded = true;
+    clearTimeout(this.waitTimer);
+    this.waitTimer = null;
+    if (this.activeGame) {
+      this.activeGame.finished = true;
+      if (scores && this.network.slot !== 'host') {
+        Object.assign(this.activeGame.scores, scores);
+        this.activeGame.updateHudScores();
+      }
     }
 
+    for (const s of winnerSlots) ms.matchWins[s] = (ms.matchWins[s] || 0) + 1;
+    const topSlots = () => {
+      const best = Math.max(0, ...Object.values(ms.matchWins));
+      return Object.keys(ms.matchWins).filter((s) => ms.matchWins[s] === best);
+    };
+
     let matchOver = false;
-    let finalWinner = winnerSlot;
+    let finalWinners = winnerSlots;
 
     if (ms.format === 'single') {
       matchOver = true;
     } else if (ms.format === 'bo3' || ms.format === 'bo5') {
-      if (winnerSlot && ms.matchWins[winnerSlot] >= ms.targetWins) {
-        matchOver = true;
-        finalWinner = winnerSlot;
-      }
+      finalWinners = Object.keys(ms.matchWins).filter((s) => ms.matchWins[s] >= ms.targetWins);
+      matchOver = finalWinners.length > 0;
     } else if (ms.format === 'medley') {
       if (ms.suddenDeath) {
-        if (winnerSlot) {
-          matchOver = true;
-          finalWinner = winnerSlot;
-        }
+        // 연장전은 공동 1등끼리의 승부
+        finalWinners = winnerSlots.filter((s) => ms.suddenDeath.includes(s));
+        matchOver = finalWinners.length === 1;
       } else if (ms.roundIdx + 1 >= ms.medleyGames.length) {
-        const entries = Object.entries(ms.matchWins).sort((a, b) => b[1] - a[1]);
-        if (entries.length >= 2 && entries[0][1] === entries[1][1]) {
-          ms.suddenDeath = true;
-          showToast('종합 점수 동점! 서든데스 연장전을 시작합니다!');
+        const top = topSlots();
+        if (top.length > 1) {
+          ms.suddenDeath = top;
+          showToast('종합 점수 동점! 연장전을 시작합니다!');
         } else {
           matchOver = true;
-          finalWinner = entries[0]?.[0] || null;
+          finalWinners = top;
         }
       }
     }
 
     if (!matchOver) {
       ms.roundIdx++;
-      const nextStartAt = this.network.getServerNow() + 2200;
-      showToast(`${winnerSlot ? (room.players?.[winnerSlot]?.nickname + ' 라운드 승리!') : '무승부!'} 다음 라운드를 준비합니다.`);
-      setTimeout(() => {
-        if (this.matchState === ms) this._launchRound(nextStartAt);
-      }, 900);
+      this._renderHudScores(scores || {});
+      const names = winnerSlots.map((s) => room.players?.[s]?.nickname || s).join(', ');
+      showToast(`${names ? `${names} 라운드 승리!` : '무승부!'} 다음 라운드를 준비합니다.`);
+      clearTimeout(this.nextRoundTimer);
+      this.nextRoundTimer = setTimeout(() => {
+        if (this.matchState === ms) this._launchRound(nextStartAt || this.network.getServerNow() + 3000);
+      }, 1200);
       return;
     }
 
-    if (finalWinner === this.network.slot) sound.play('win');
+    ms.over = true;
+    if (finalWinners.includes(this.network.slot)) sound.play('win');
     else sound.play('lose');
 
     if (this.network.slot === 'host') {
       this.network.sendEvent('round_result', {
-        winnerSlot: finalWinner,
+        winnerSlot: finalWinners[0] || null,
+        winnerSlots: finalWinners,
         reason,
         phase: 'result'
       });
     }
-    this._showResultModal(finalWinner, reason);
+    this._showResultModal(finalWinners, reason);
   }
 
-  _showResultModal(winnerSlot, reason) {
+  _showResultModal(winners, reason) {
     const room = this.network.room;
     if (!room) return;
-    const winnerName = winnerSlot ? (room.players?.[winnerSlot]?.nickname || winnerSlot) : '무승부';
+    const names = winners.map((s) => room.players?.[s]?.nickname || s);
     if (this.resultTitleEl) {
-      this.resultTitleEl.textContent = winnerSlot ? `${winnerName} 승리!` : '무승부!';
+      this.resultTitleEl.textContent = names.length > 1 ? `${names.join(', ')} 공동 우승!`
+        : names.length === 1 ? `${names[0]} 승리!` : '무승부!';
     }
     if (this.resultReasonEl) {
       this.resultReasonEl.textContent = reason || '경기가 종료되었습니다.';
     }
-    this._renderResultScores(room, winnerSlot);
+    this._renderResultScores(room, winners);
     if (this.rematchBtn) this.rematchBtn.disabled = false;
     this.resultModal?.classList.remove('hidden');
   }
 
-  _renderResultScores(room, tentativeWinner = null) {
+  _renderResultScores(room, winners = this._lastWinners || []) {
     if (!this.resultScoresEl || !room) return;
+    this._lastWinners = winners;
     this.resultScoresEl.innerHTML = '';
     const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
     slots.forEach((s) => {
@@ -459,7 +581,7 @@ export class GameShellController {
       const baseWins = room.seriesScores?.[s] || 0;
       const streakText = room.streak?.slot === s && room.streak?.count >= 2 ? ` · ${room.streak.count}연승` : '';
       const row = el('div', { className: 'result-row' }, [
-        el('strong', { textContent: `${p.nickname}${s === tentativeWinner ? ' 🏆' : ''}` }),
+        el('strong', { textContent: `${p.nickname}${winners.includes(s) ? ' 🏆' : ''}` }),
         el('span', { textContent: `누적 ${baseWins}승${streakText}` })
       ]);
       this.resultScoresEl.appendChild(row);
@@ -474,13 +596,19 @@ export class GameShellController {
 
   handleRemoteEvent(evt) {
     if (!evt || this.aiSession) return;
-    if (evt.type === 'game_evt' && this.activeGame && !this.activeGame.finished) {
-      if (evt.fromSlot !== this.network.slot) {
-        this.activeGame.onRemoteEvent(evt.payload);
-      }
-    } else if (evt.type === 'rt_delta' && this.activeGame && !this.activeGame.finished) {
-      if (evt.fromSlot !== this.network.slot) {
-        this.activeGame.onRealtimeData(evt.fromSlot, evt.payload);
+    if (evt.type === 'game_evt') {
+      if (evt.fromSlot !== this.network.slot) this._onGameEvent(evt);
+    } else if (evt.type === 'rt_delta') {
+      if (evt.fromSlot !== this.network.slot) this._onRealtime(evt.fromSlot, evt.payload);
+    } else if (evt.type === 'match_aborted') {
+      this._handleAborted(evt.payload || {});
+    } else if (evt.type === 'player_left' || evt.type === 'host_promoted') {
+      if (this.matchState?.over && !this.resultModal?.classList.contains('hidden')) {
+        if (evt.type === 'player_left' && this.resultReasonEl) {
+          this.resultReasonEl.textContent = `${evt.payload?.nickname || '상대'}님이 방을 나갔습니다.`;
+        }
+        this._renderResultScores(this.network.room);
+        if (this.rematchBtn) this.rematchBtn.disabled = true;
       }
     } else if (evt.type === 'rematch_vote') {
       if (this.network.room) this._renderResultScores(this.network.room);
@@ -489,31 +617,60 @@ export class GameShellController {
       if (this.rematchBtn) this.rematchBtn.disabled = false;
       const room = this.network.room;
       if (room) {
+        if (this.onEnterGame) this.onEnterGame();
         this.startMatch({
-          startAt: this.network.getServerNow() + 2900,
+          startAt: evt.ts ? evt.ts + 3600 : this.network.getServerNow() + 2900,
           seed: `${room.code}_${evt.payload?.roundToken || Date.now()}`,
           settings: room.settings
         });
       }
     } else if (evt.type === 'round_result') {
-      if (this.network.room) {
-        if (this.resultModal?.classList.contains('hidden')) {
-          if (this.activeGame) this.activeGame.finished = true;
-          if (evt.payload?.winnerSlot === this.network.slot) sound.play('win');
-          else sound.play('lose');
-          this._showResultModal(evt.payload?.winnerSlot, evt.payload?.reason);
-        } else {
-          this._renderResultScores(this.network.room, evt.payload?.winnerSlot);
-        }
+      const winners = evt.payload?.winnerSlots || (evt.payload?.winnerSlot ? [evt.payload.winnerSlot] : []);
+      const ms = this.matchState;
+      if (!ms || !this.network.room) return;
+      if (!ms.over) {
+        ms.over = true;
+        ms.roundEnded = true;
+        clearTimeout(this.waitTimer);
+        clearTimeout(this.nextRoundTimer);
+        if (this.activeGame) this.activeGame.finished = true;
+        if (winners.includes(this.network.slot)) sound.play('win');
+        else sound.play('lose');
+        this._showResultModal(winners, evt.payload?.reason);
+      } else if (!this.resultModal?.classList.contains('hidden')) {
+        this._renderResultScores(this.network.room, winners);
       }
     } else if (evt.type === 'phase_change' && evt.payload?.phase === 'lobby') {
-      this.resultModal?.classList.add('hidden');
-      this.cleanup();
-      this.onBackToRoom();
+      if (evt.fromSlot === this.network.slot) return; // 내가 보낸 것
+      this._exitMatch(false);
     }
   }
 
-  cleanup() {
+  /** 상대가 경기 도중 나갔거나 기권함 */
+  _handleAborted({ leftSlot, nickname, winnerSlot, gone }) {
+    const ms = this.matchState;
+    if (!ms || ms.over) return;
+    if (!gone && leftSlot === this.network.slot) return; // 내가 기권함
+    ms.over = true;
+    ms.roundEnded = true;
+    clearTimeout(this.waitTimer);
+    clearTimeout(this.nextRoundTimer);
+    this._cleanupGame();
+    const name = nickname || '상대';
+    sound.play(winnerSlot ? 'win' : 'lose');
+    if (this.resultTitleEl) this.resultTitleEl.textContent = winnerSlot ? '승리!' : '경기 중단';
+    if (this.resultReasonEl) {
+      this.resultReasonEl.textContent = winnerSlot
+        ? `${name}님이 나가서 이겼습니다.`
+        : `${name}님이 나가서 경기를 끝냈습니다.`;
+    }
+    this._renderResultScores(this.network.room, winnerSlot ? [this.network.slot] : []);
+    if (this.resultRematchEl) this.resultRematchEl.textContent = '대기실에서 새 경기를 시작할 수 있습니다.';
+    if (this.rematchBtn) this.rematchBtn.disabled = true;
+    this.resultModal?.classList.remove('hidden');
+  }
+
+  _cleanupGame() {
     if (this.aiRunner) {
       this.aiRunner.stop();
       this.aiRunner = null;
@@ -522,11 +679,19 @@ export class GameShellController {
       clearInterval(this.countdownTimer);
       this.countdownTimer = null;
     }
+    clearTimeout(this.waitTimer);
+    clearTimeout(this.nextRoundTimer);
+    this.waitTimer = null;
+    this.nextRoundTimer = null;
     this.countdownOverlay?.classList.add('hidden');
     if (this.activeGame) {
       this.activeGame.destroy();
       this.activeGame = null;
     }
+  }
+
+  cleanup() {
+    this._cleanupGame();
     this.network.closeRtc();
     this.network.setActiveMode(false);
   }

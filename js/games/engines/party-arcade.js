@@ -3,151 +3,17 @@
  */
 
 import { BaseGame } from '../base-game.js';
+import { SumoGame } from './sumo-core.js';
 import { randInt } from '../../utils/rng.js';
+import { showToast } from '../../utils/dom.js';
 import { sound } from '../../utils/sound.js';
 
 // ============================================================================
 // 1. 3/4인 스모 배틀로얄
 // ============================================================================
-export class PartySumoGame extends BaseGame {
-  init() {
-    this.w = 480;
-    this.h = 480;
-    this.ringR = 205;
-    this.createCanvas(this.w, this.h);
-    const angles = this.players.map((_, i) => (Math.PI * 2 * i) / this.players.length);
-    this.state = {};
-    this.players.forEach((s, i) => {
-      this.state[s] = {
-        x: 240 + Math.cos(angles[i]) * 105,
-        y: 240 + Math.sin(angles[i]) * 105,
-        vx: 0,
-        vy: 0,
-        alive: true
-      };
-    });
-    this.lastSync = 0;
-    this.onKey('keydown', () => {});
-    this.onKey('keyup', () => {});
-  }
-
-  start() {
-    this.started = true;
-    this.setBanner('방향키/WASD로 밀쳐내어 최후의 1인이 되세요!');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      this._step(dt, now);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
-  }
-
-  _step(dt, now) {
-    const me = this.state[this.mySlot];
-    if (me && me.alive) {
-      const acc = 620 * dt;
-      if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.vx -= acc;
-      if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.vx += acc;
-      if (this.keysDown.has('ArrowUp') || this.keysDown.has('w')) me.vy -= acc;
-      if (this.keysDown.has('ArrowDown') || this.keysDown.has('s')) me.vy += acc;
-    }
-
-    if (!this.isHost) {
-      if (me && me.alive) {
-        me.x += me.vx * dt; me.y += me.vy * dt;
-        me.vx *= 0.9; me.vy *= 0.9;
-      }
-      if (now - this.lastSync > 55) {
-        this.lastSync = now;
-        this.sendRealtime({ kind: 'pos', x: me.x, y: me.y, vx: me.vx, vy: me.vy });
-      }
-      return;
-    }
-
-    for (const s of this.players) {
-      const p = this.state[s];
-      if (!p.alive) continue;
-      p.x += p.vx * dt; p.y += p.vy * dt;
-      p.vx *= 0.9; p.vy *= 0.9;
-      if (Math.hypot(p.x - 240, p.y - 240) > this.ringR) {
-        p.alive = false;
-        sound.play('hit');
-      }
-    }
-
-    for (let i = 0; i < this.players.length; i++) {
-      for (let j = i + 1; j < this.players.length; j++) {
-        const a = this.state[this.players[i]];
-        const b = this.state[this.players[j]];
-        if (!a.alive || !b.alive) continue;
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const d = Math.hypot(dx, dy);
-        if (d < 40 && d > 0.01) {
-          const nx = dx / d, ny = dy / d;
-          const push = (40 - d) * 0.5;
-          a.x -= nx * push; a.y -= ny * push;
-          b.x += nx * push; b.y += ny * push;
-          a.vx -= nx * 130; a.vy -= ny * 130;
-          b.vx += nx * 130; b.vy += ny * 130;
-          sound.play('hit');
-        }
-      }
-    }
-
-    const alive = this.players.filter((s) => this.state[s].alive);
-    if (alive.length <= 1) {
-      const w = alive[0] || this.players[0];
-      this.scores[w] = 1;
-      this.updateHudScores();
-      this.sendGameEvent('ko', { winnerSlot: w });
-      this.finishGame({ winnerSlot: w, reason: '배틀로얄 최후 생존!' });
-      return;
-    }
-
-    if (now - this.lastSync > 55) {
-      this.lastSync = now;
-      this.sendRealtime({ kind: 'state', state: this.state });
-    }
-  }
-
-  onRealtimeData(from, msg) {
-    if (!msg) return;
-    if (this.isHost && msg.kind === 'pos' && this.state[from]) {
-      this.state[from].x = msg.x; this.state[from].y = msg.y;
-      this.state[from].vx = msg.vx; this.state[from].vy = msg.vy;
-    } else if (!this.isHost && msg.kind === 'state') {
-      this.state = msg.state;
-    }
-  }
-
-  onRemoteEvent(evt) {
-    if (!evt) return;
-    if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'ko') {
-      this.scores[evt.winnerSlot] = 1;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '배틀로얄 최후 생존!' });
-    }
-  }
-
-  render() {
-    const g = this.g;
-    if (!g) return;
-    g.fillStyle = '#0F172A';
-    g.fillRect(0, 0, this.w, this.h);
-    g.fillStyle = '#1E293B';
-    g.beginPath(); g.arc(240, 240, this.ringR, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = '#F59E0B'; g.lineWidth = 4; g.stroke();
-    for (const s of this.players) {
-      const p = this.state[s];
-      if (!p.alive) continue;
-      g.fillStyle = this.getPlayerColor(s);
-      g.beginPath(); g.arc(p.x, p.y, 20, 0, Math.PI * 2); g.fill();
-    }
+export class PartySumoGame extends SumoGame {
+  get cfg() {
+    return { size: 480, ringR: 205, bodyR: 20, startR: 105, accel: 620, bump: 130, winReason: '배틀로얄 최후 생존!' };
   }
 }
 
@@ -184,17 +50,11 @@ export class PartyCoinGrabGame extends BaseGame {
       this.timeLeft = Math.max(0, this.timeLeft - 1);
       this.setBanner(`남은 시간 ${this.timeLeft}초 · 네온 코인을 먼저 모으세요!`);
       if (this.timeLeft === 0 && this.isHost) {
-        const sorted = this.computeRankings(null);
-        this.sendGameEvent('end', { winnerSlot: sorted[0], scores: this.scores });
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '코인 쟁탈전 종료' });
+        this.finishByScore('코인 쟁탈전 종료');
       }
     }, 1000);
 
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.runLoop((dt, now) => {
       const me = this.pos[this.mySlot];
       if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.x = Math.max(16, me.x - 260 * dt);
       if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.x = Math.min(this.w - 16, me.x + 260 * dt);
@@ -204,27 +64,32 @@ export class PartyCoinGrabGame extends BaseGame {
       if (this.isHost) {
         for (let i = this.coins.length - 1; i >= 0; i--) {
           const c = this.coins[i];
-          for (const s of this.players) {
-            if (Math.hypot(this.pos[s].x - c.x, this.pos[s].y - c.y) < 24) {
-              this.scores[s] += c.val;
-              this.updateHudScores();
-              sound.play('score');
-              this.coins.splice(i, 1);
-              this._spawnCoin();
-              break;
-            }
+          const s = this._nearest((p) => Math.hypot(p.x - c.x, p.y - c.y), 24);
+          if (s) {
+            this.scores[s] += c.val;
+            this.updateHudScores();
+            sound.play('score');
+            this.coins.splice(i, 1);
+            this._spawnCoin();
           }
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
       if (this.isHost) this.sendRealtime({ kind: 'state', coins: this.coins, pos: this.pos, scores: this.scores });
       else this.sendRealtime({ kind: 'pos', x: this.pos[this.mySlot].x, y: this.pos[this.mySlot].y });
     }, 60);
+  }
+
+  /** 여럿이 닿았으면 가장 가까운 사람이 갖는다. */
+  _nearest(distOf, limit) {
+    let best = null, bestD = limit;
+    for (const s of this.players) {
+      const d = distOf(this.pos[s]);
+      if (d < bestD) { bestD = d; best = s; }
+    }
+    return best;
   }
 
   _spawnCoin() {
@@ -245,11 +110,6 @@ export class PartyCoinGrabGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'end') {
-      this.scores = evt.scores || this.scores;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '코인 쟁탈전 종료' });
-    }
   }
 
   render() {
@@ -282,27 +142,22 @@ export class PartyKothGame extends BaseGame {
       this.pos[s] = { x: 80 + i * 95, y: 320 };
     });
     this.zone = { x: 240, y: 180, r: 58 };
+    this.hold = Object.fromEntries(this.players.map((s) => [s, 0]));
     this.onKey('keydown', () => {});
     this.onKey('keyup', () => {});
   }
 
   start() {
     this.started = true;
-    this.setBanner('황금 왕좌 원 안에 머물러 점령 게이지 100을 먼저 채우세요!');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.setBanner('황금 왕좌 원 안에 머물러 점령 게이지 100을 먼저 채우세요! (제한 시간 90초)');
+    const endAt = performance.now() + 90000;
+    this.runLoop((dt, now) => {
       const me = this.pos[this.mySlot];
       if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.x = Math.max(16, me.x - 240 * dt);
       if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.x = Math.min(this.w - 16, me.x + 240 * dt);
       if (this.keysDown.has('ArrowUp') || this.keysDown.has('w')) me.y = Math.max(16, me.y - 240 * dt);
       if (this.keysDown.has('ArrowDown') || this.keysDown.has('s')) me.y = Math.min(this.h - 16, me.y + 240 * dt);
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
 
     this.setInterval(() => {
       if (this.finished) return;
@@ -311,14 +166,20 @@ export class PartyKothGame extends BaseGame {
         this.zone.y = 200 + Math.sin(performance.now() / 1200) * 80;
         for (const s of this.players) {
           if (Math.hypot(this.pos[s].x - this.zone.x, this.pos[s].y - this.zone.y) < this.zone.r) {
-            this.scores[s] = Math.min(100, (this.scores[s] || 0) + 4);
+            this.hold[s] = Math.min(100, this.hold[s] + 0.8); // 왕좌에 10초쯤 머물면 승리
+            this.scores[s] = Math.floor(this.hold[s] + 0.001);
             this.updateHudScores();
-            if (this.scores[s] >= 100) {
-              this.sendGameEvent('win', { winnerSlot: s, scores: this.scores });
-              this.finishGame({ winnerSlot: s, reason: '왕좌 100% 점령!' });
-              return;
-            }
           }
+        }
+        // 같은 순간에 100이 된 사람은 공동 우승
+        if (this.players.some((s) => this.scores[s] >= 100)) {
+          this.finishByScore('왕좌 100% 점령!');
+          return;
+        }
+        // 서로 밀고 당기느라 끝나지 않으면 90초에 점령 게이지가 높은 사람이 이긴다.
+        if (performance.now() >= endAt) {
+          this.finishByScore('왕좌 쟁탈전 시간 종료');
+          return;
         }
         this.sendRealtime({ kind: 'state', zone: this.zone, pos: this.pos, scores: this.scores });
       } else {
@@ -341,11 +202,6 @@ export class PartyKothGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'win') {
-      this.scores = evt.scores || this.scores;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '왕좌 100% 점령!' });
-    }
   }
 
   render() {
@@ -377,7 +233,9 @@ export class PartyBombTagGame extends BaseGame {
     this.players.forEach((s, i) => {
       this.pos[s] = { x: 90 + i * 95, y: 200 };
     });
-    this.bomber = this.players[0];
+    this.alive = {};
+    for (const s of this.players) this.alive[s] = true;
+    this.bomber = this.players[randInt(0, this.players.length - 1, this.rng)]; // 첫 술래는 무작위
     this.fuse = 18;
     this.tagCooldown = 0;
     this.onKey('keydown', () => {});
@@ -390,22 +248,12 @@ export class PartyBombTagGame extends BaseGame {
       if (this.finished) return;
       this.fuse = Math.max(0, this.fuse - 1);
       this.setBanner(`💣 폭탄 보유: ${this.getPlayerName(this.bomber)} · 폭발까지 ${this.fuse}초`);
-      if (this.fuse === 0 && this.isHost) {
-        const survivors = this.players.filter((s) => s !== this.bomber);
-        for (const s of survivors) this.scores[s] = 1;
-        this.updateHudScores();
-        this.sendGameEvent('boom', { loser: this.bomber, winnerSlot: survivors[0] });
-        this.finishGame({ winnerSlot: survivors[0], reason: `${this.getPlayerName(this.bomber)} 폭탄 폭발!` });
-      }
+      if (this.fuse === 0 && this.isHost) this._explode();
     }, 1000);
 
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.runLoop((dt, now) => {
       const me = this.pos[this.mySlot];
-      const spd = this.bomber === this.mySlot ? 265 : 230;
+      const spd = !this.alive[this.mySlot] ? 0 : this.bomber === this.mySlot ? 265 : 230;
       if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.x = Math.max(16, me.x - spd * dt);
       if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) me.x = Math.min(this.w - 16, me.x + spd * dt);
       if (this.keysDown.has('ArrowUp') || this.keysDown.has('w')) me.y = Math.max(16, me.y - spd * dt);
@@ -414,7 +262,7 @@ export class PartyBombTagGame extends BaseGame {
       if (this.isHost && now > this.tagCooldown) {
         const bPos = this.pos[this.bomber];
         for (const s of this.players) {
-          if (s !== this.bomber && Math.hypot(bPos.x - this.pos[s].x, bPos.y - this.pos[s].y) < 30) {
+          if (s !== this.bomber && this.alive[s] && Math.hypot(bPos.x - this.pos[s].x, bPos.y - this.pos[s].y) < 30) {
             this.bomber = s;
             this.tagCooldown = now + 700;
             sound.play('hit');
@@ -422,13 +270,10 @@ export class PartyBombTagGame extends BaseGame {
           }
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
-      if (this.isHost) this.sendRealtime({ kind: 'state', bomber: this.bomber, pos: this.pos });
+      if (this.isHost) this.sendRealtime({ kind: 'state', bomber: this.bomber, pos: this.pos, alive: this.alive, fuse: this.fuse });
       else this.sendRealtime({ kind: 'pos', x: this.pos[this.mySlot].x, y: this.pos[this.mySlot].y });
     }, 60);
   }
@@ -438,6 +283,8 @@ export class PartyBombTagGame extends BaseGame {
     if (this.isHost && msg.kind === 'pos' && this.pos[from]) this.pos[from] = { x: msg.x, y: msg.y };
     else if (!this.isHost && msg.kind === 'state') {
       this.bomber = msg.bomber;
+      this.alive = msg.alive || this.alive;
+      this.fuse = msg.fuse ?? this.fuse;
       for (const s of this.players) if (s !== this.mySlot && msg.pos[s]) this.pos[s] = msg.pos[s];
     }
   }
@@ -446,10 +293,29 @@ export class PartyBombTagGame extends BaseGame {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
     else if (evt.actionType === 'boom') {
-      this.scores[evt.winnerSlot] = 1;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: `${this.getPlayerName(evt.loser)} 폭탄 폭발!` });
+      this.alive[evt.loser] = false;
+      this.bomber = evt.next;
+      this.fuse = 15;
+      sound.play('hit');
+      showToast(`💥 ${this.getPlayerName(evt.loser)} 탈락!`);
     }
+  }
+
+  /** (방장) 폭탄이 터져 술래가 탈락한다. 한 명만 남을 때까지 이어진다. */
+  _explode() {
+    const loser = this.bomber;
+    this.alive[loser] = false;
+    sound.play('hit');
+    const left = this.players.filter((s) => this.alive[s]);
+    if (left.length <= 1) {
+      this.finishBySurvival(left, [], `${this.getPlayerName(loser)} 폭탄 폭발!`);
+      return;
+    }
+    this.bomber = left[randInt(0, left.length - 1)];
+    this.fuse = 15;
+    this.tagCooldown = performance.now() + 1000;
+    this.sendGameEvent('boom', { loser, next: this.bomber });
+    showToast(`💥 ${this.getPlayerName(loser)} 탈락!`);
   }
 
   render() {
@@ -459,6 +325,7 @@ export class PartyBombTagGame extends BaseGame {
     g.fillRect(0, 0, this.w, this.h);
     for (const s of this.players) {
       const p = this.pos[s];
+      if (!this.alive[s]) continue;
       g.fillStyle = this.getPlayerColor(s);
       g.beginPath(); g.arc(p.x, p.y, 16, 0, Math.PI * 2); g.fill();
       if (s === this.bomber) {
@@ -514,13 +381,21 @@ export class QuadAirHockeyGame extends BaseGame {
   start() {
     this.started = true;
     this.setBanner('드래그 전용으로 퍽을 막아내며 상대 골대에 넣으세요! (체력 5)');
-    const loop = () => {
-      if (this.finished) return;
+    // 모니터 주사율이 달라도 퍽의 빠르기가 같도록 1초에 60번 계산한다.
+    this.runLoop(() => {
       if (this.isHost) {
         this.puck.x += this.puck.vx;
         this.puck.y += this.puck.vy;
         this.puck.vx *= this.friction;
         this.puck.vy *= this.friction;
+
+        // 퍽이 거의 멈추면 다시 굴려 준다.
+        const speed = Math.hypot(this.puck.vx, this.puck.vy);
+        if (speed < 1.2) {
+          const k = 1.2 / (speed || 1);
+          this.puck.vx = speed ? this.puck.vx * k : 1.2;
+          this.puck.vy *= k;
+        }
 
         const inCenter = (v) => Math.abs(v - 230) < 65;
         let hitSide = null;
@@ -544,9 +419,7 @@ export class QuadAirHockeyGame extends BaseGame {
           sound.play('score');
           this.puck = { x: 230, y: 230, vx: (Math.random() > 0.5 ? 1 : -1) * 3.1, vy: (Math.random() > 0.5 ? 1 : -1) * 2.3 };
           if (this.scores[hitSide] <= 0) {
-            const sorted = this.computeRankings(null);
-            this.sendGameEvent('end', { winnerSlot: sorted[0], scores: this.scores });
-            this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '쿼드 에어하키 종료' });
+            this.finishByScore('쿼드 에어하키 종료');
             return;
           }
         }
@@ -565,10 +438,7 @@ export class QuadAirHockeyGame extends BaseGame {
           }
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
       if (this.isHost) this.sendRealtime({ kind: 'state', pads: this.pads, puck: this.puck, scores: this.scores });
@@ -590,11 +460,6 @@ export class QuadAirHockeyGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'end') {
-      this.scores = evt.scores || this.scores;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '쿼드 에어하키 종료' });
-    }
   }
 
   render() {
@@ -632,20 +497,22 @@ export class PartyLaserDodgeGame extends BaseGame {
       this.pos[s] = { x: 230 + Math.cos(ang) * 140, y: 230 + Math.sin(ang) * 140 };
       this.alive[s] = true;
     });
-    this.angle = 0;
+    this.angle = -Math.PI / this.players.length / 2; // 처음에는 아무에게도 닿지 않는 방향
+    this.elapsed = 0;
+    this.safeTime = 2; // 처음 2초는 맞아도 괜찮음
+    this.beamLen = 330; // 모서리까지 닿는 길이
     this.onKey('keydown', () => {});
     this.onKey('keyup', () => {});
   }
 
   start() {
     this.started = true;
-    this.setBanner('회전하는 레이저 빔을 피해 끝까지 생존하세요!');
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      this.angle += dt * 1.45;
+    this.setBanner('회전하는 레이저 빔을 피해 끝까지 생존하세요! (처음 2초는 안전)');
+    this.runLoop((dt, now) => {
+      this.elapsed += dt;
+      const safe = this.elapsed < this.safeTime;
+      // 점점 빨라진다.
+      this.angle += dt * (safe ? 0.35 : 1.2 + (this.elapsed - this.safeTime) * 0.035);
       const me = this.pos[this.mySlot];
       if (this.alive[this.mySlot]) {
         if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) me.x = Math.max(20, me.x - 240 * dt);
@@ -654,37 +521,23 @@ export class PartyLaserDodgeGame extends BaseGame {
         if (this.keysDown.has('ArrowDown') || this.keysDown.has('s')) me.y = Math.min(this.h - 20, me.y + 240 * dt);
       }
       if (this.isHost) {
-        for (const s of this.players) {
-          if (!this.alive[s]) continue;
-          const p = this.pos[s];
-          const dx = p.x - 230, dy = p.y - 230;
-          const r = Math.hypot(dx, dy);
-          if (r > 20) {
-            const pAng = Math.atan2(dy, dx);
-            const diff = Math.abs(Math.sin(pAng - this.angle));
-            if (diff < 0.06 && r < 220) {
-              this.alive[s] = false;
-              sound.play('hit');
-            }
+        const wasAlive = this.players.filter((s) => this.alive[s]);
+        for (const s of wasAlive) {
+          // 빔은 가운데를 지나는 긴 막대. 막대와의 거리로 맞았는지 본다. (가운데·모서리도 안전하지 않음)
+          const dx = this.pos[s].x - 230, dy = this.pos[s].y - 230;
+          const gap = Math.abs(dx * Math.sin(this.angle) - dy * Math.cos(this.angle));
+          if (!safe && gap < 13 && Math.hypot(dx, dy) < this.beamLen) {
+            this.alive[s] = false;
+            sound.play('hit');
           }
         }
-        const aliveList = this.players.filter((s) => this.alive[s]);
-        if (aliveList.length <= 1) {
-          const w = aliveList[0] || this.players[0];
-          this.scores[w] = 1;
-          this.updateHudScores();
-          this.sendGameEvent('end', { winnerSlot: w });
-          this.finishGame({ winnerSlot: w, reason: '레이저 서바이벌 승리!' });
-          return;
-        }
+        const aliveList = wasAlive.filter((s) => this.alive[s]);
+        if (aliveList.length <= 1) this.finishBySurvival(aliveList, wasAlive, '레이저 서바이벌 승리!');
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
-      if (this.isHost) this.sendRealtime({ kind: 'state', pos: this.pos, alive: this.alive, angle: this.angle });
+      if (this.isHost) this.sendRealtime({ kind: 'state', pos: this.pos, alive: this.alive, angle: this.angle, elapsed: this.elapsed });
       else this.sendRealtime({ kind: 'pos', x: this.pos[this.mySlot].x, y: this.pos[this.mySlot].y });
     }, 60);
   }
@@ -695,6 +548,7 @@ export class PartyLaserDodgeGame extends BaseGame {
     else if (!this.isHost && msg.kind === 'state') {
       this.alive = msg.alive;
       this.angle = msg.angle;
+      this.elapsed = msg.elapsed ?? this.elapsed;
       for (const s of this.players) if (s !== this.mySlot && msg.pos[s]) this.pos[s] = msg.pos[s];
     }
   }
@@ -702,11 +556,6 @@ export class PartyLaserDodgeGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'end') {
-      this.scores[evt.winnerSlot] = 1;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '레이저 서바이벌 승리!' });
-    }
   }
 
   render() {
@@ -714,11 +563,11 @@ export class PartyLaserDodgeGame extends BaseGame {
     if (!g) return;
     g.fillStyle = '#090D16';
     g.fillRect(0, 0, this.w, this.h);
-    g.strokeStyle = '#EF4444';
+    g.strokeStyle = this.elapsed < this.safeTime ? 'rgba(239,68,68,0.3)' : '#EF4444';
     g.lineWidth = 6;
     g.beginPath();
-    g.moveTo(230 - Math.cos(this.angle) * 220, 230 - Math.sin(this.angle) * 220);
-    g.lineTo(230 + Math.cos(this.angle) * 220, 230 + Math.sin(this.angle) * 220);
+    g.moveTo(230 - Math.cos(this.angle) * this.beamLen, 230 - Math.sin(this.angle) * this.beamLen);
+    g.lineTo(230 + Math.cos(this.angle) * this.beamLen, 230 + Math.sin(this.angle) * this.beamLen);
     g.stroke();
     for (const s of this.players) {
       if (!this.alive[s]) continue;
@@ -752,7 +601,7 @@ export class PartyDash100mGame extends BaseGame {
   }
 
   _step() {
-    if (this.finished) return;
+    if (this.finished || !this.started) return;
     this.scores[this.mySlot] = Math.min(100, (this.scores[this.mySlot] || 0) + 4);
     this.updateHudScores();
     sound.play('click');
@@ -776,19 +625,28 @@ export class PartyDash100mGame extends BaseGame {
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    for (const s of this.players) {
-      const row = document.createElement('div');
-      row.className = 'result-row';
-      row.innerHTML = `<span>${this.getPlayerName(s)}</span><strong>${this.scores[s] || 0}m / 100m</strong>`;
-      this.panel.appendChild(row);
+    if (!this.rows) {
+      // 버튼을 매번 새로 만들면 누르는 도중 사라져 안 눌리므로 한 번만 만든다.
+      this.rows = {};
+      for (const s of this.players) {
+        const row = document.createElement('div');
+        row.className = 'result-row';
+        const name = document.createElement('span');
+        name.textContent = this.getPlayerName(s);
+        const dist = document.createElement('strong');
+        row.appendChild(name);
+        row.appendChild(dist);
+        this.rows[s] = dist;
+        this.panel.appendChild(row);
+      }
+      const b = document.createElement('button');
+      b.className = 'btn btn-primary';
+      b.style.height = '64px';
+      b.textContent = '달리기! (Space / 연타)';
+      this.on(b, 'click', () => this._step());
+      this.panel.appendChild(b);
     }
-    const b = document.createElement('button');
-    b.className = 'btn btn-primary';
-    b.style.height = '64px';
-    b.textContent = '달리기! (Space / 연타)';
-    this.on(b, 'click', () => this._step());
-    this.panel.appendChild(b);
+    for (const s of this.players) this.rows[s].textContent = `${this.scores[s] || 0}m / 100m`;
   }
 }
 
@@ -851,23 +709,27 @@ export class PartyRlglGame extends BaseGame {
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    const sig = document.createElement('div');
-    sig.style.padding = '16px';
-    sig.style.borderRadius = '14px';
-    sig.style.textAlign = 'center';
-    sig.style.fontWeight = '700';
-    sig.style.color = '#FFF';
-    sig.style.background = this.light === 'green' ? '#22C55E' : '#EF4444';
-    sig.textContent = this.light === 'green' ? '🟢 초록불! 전진하세요' : '🔴 빨간불! 멈추세요';
-    this.panel.appendChild(sig);
+    if (!this.sigEl) {
+      const sig = document.createElement('div');
+      sig.style.padding = '16px';
+      sig.style.borderRadius = '14px';
+      sig.style.textAlign = 'center';
+      sig.style.fontWeight = '700';
+      sig.style.color = '#FFF';
+      this.sigEl = sig;
+      this.panel.appendChild(sig);
 
-    const b = document.createElement('button');
-    b.className = 'btn btn-primary';
-    b.style.height = '58px';
-    b.textContent = `전진하기 (${this.scores[this.mySlot] || 0} / 100)`;
-    this.on(b, 'click', () => this._move());
-    this.panel.appendChild(b);
+      const b = document.createElement('button');
+      b.className = 'btn btn-primary';
+      b.style.height = '58px';
+      this.on(b, 'click', () => this._move());
+      this.btnEl = b;
+      this.panel.appendChild(b);
+    }
+    const green = this.light === 'green';
+    this.sigEl.style.background = green ? '#22C55E' : '#EF4444';
+    this.sigEl.textContent = green ? '🟢 초록불! 전진하세요' : '🔴 빨간불! 멈추세요';
+    this.btnEl.textContent = `전진하기 (${this.scores[this.mySlot] || 0} / 100)`;
   }
 }
 
@@ -898,18 +760,12 @@ export class PartyStarCatchGame extends BaseGame {
       this.timeLeft = Math.max(0, this.timeLeft - 1);
       this.setBanner(`남은 시간 ${this.timeLeft}초 · ⭐ 별은 받고 🌑 유성은 피하세요`);
       if (this.timeLeft === 0 && this.isHost) {
-        const sorted = this.computeRankings(null);
-        this.sendGameEvent('end', { winnerSlot: sorted[0], scores: this.scores });
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '별빛 캐치 종료' });
+        this.finishByScore('별빛 캐치 종료');
       }
     }, 1000);
 
     let spawn = 0;
-    let last = performance.now();
-    const loop = (now) => {
-      if (this.finished) return;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
+    this.runLoop((dt, now) => {
       if (this.keysDown.has('ArrowLeft') || this.keysDown.has('a')) this.px[this.mySlot] = Math.max(24, this.px[this.mySlot] - 280 * dt);
       if (this.keysDown.has('ArrowRight') || this.keysDown.has('d')) this.px[this.mySlot] = Math.min(this.w - 24, this.px[this.mySlot] + 280 * dt);
 
@@ -924,22 +780,21 @@ export class PartyStarCatchGame extends BaseGame {
           it.y += 170 * dt;
           if (it.y > this.h + 10) { this.items.splice(i, 1); continue; }
           if (it.y > this.h - 45) {
+            let who = null, near = 26;
             for (const s of this.players) {
-              if (Math.abs(it.x - this.px[s]) < 26) {
-                this.scores[s] = Math.max(0, (this.scores[s] || 0) + (it.bad ? -2 : 2));
-                this.updateHudScores();
-                sound.play(it.bad ? 'hit' : 'score');
-                this.items.splice(i, 1);
-                break;
-              }
+              const d = Math.abs(it.x - this.px[s]);
+              if (d < near) { near = d; who = s; }
+            }
+            if (who) {
+              this.scores[who] = Math.max(0, (this.scores[who] || 0) + (it.bad ? -2 : 2));
+              this.updateHudScores();
+              sound.play(it.bad ? 'hit' : 'score');
+              this.items.splice(i, 1);
             }
           }
         }
       }
-      this.render();
-      this.raf(loop);
-    };
-    this.raf(loop);
+    });
     this.setInterval(() => {
       if (this.finished) return;
       if (this.isHost) this.sendRealtime({ kind: 'state', items: this.items, px: this.px, scores: this.scores });
@@ -961,11 +816,6 @@ export class PartyStarCatchGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'rt_delta') this.onRealtimeData(evt.fromSlot, evt);
-    else if (evt.actionType === 'end') {
-      this.scores = evt.scores || this.scores;
-      this.updateHudScores();
-      this.finishGame({ winnerSlot: evt.winnerSlot, reason: '별빛 캐치 종료' });
-    }
   }
 
   render() {
@@ -1031,8 +881,7 @@ export class PartyRhythmGame extends BaseGame {
 
   _checkEnd() {
     if (this.hits >= 8 && Object.values(this.doneMap || {}).filter(Boolean).length >= this.players.length - 1) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '리듬 배틀 종료' });
+      this.finishByScore('리듬 배틀 종료');
     }
   }
 
@@ -1125,8 +974,7 @@ export class PartyTowerGame extends BaseGame {
 
   _checkDone() {
     if (this.players.every((s) => this.doneMap[s])) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '타워 쌓기 종료' });
+      this.finishByScore('타워 쌓기 종료');
     }
   }
 
@@ -1209,8 +1057,7 @@ export class PartyPowerCrashGame extends BaseGame {
 
   _checkDone() {
     if (this.players.every((s) => this.doneMap[s])) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: `목표 ${this.target}% 크래시` });
+      this.finishByScore(`목표 ${this.target}% 크래시`);
     }
   }
 
@@ -1225,19 +1072,23 @@ export class PartyPowerCrashGame extends BaseGame {
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    const bar = document.createElement('div');
-    bar.style.height = '28px';
-    bar.style.borderRadius = '12px';
-    bar.style.background = `linear-gradient(90deg, var(--accent) ${this.gauge}%, var(--bg-subtle) ${this.gauge}%)`;
-    bar.style.border = '1px solid var(--border-strong)';
-    this.panel.appendChild(bar);
+    if (!this.barEl) {
+      const bar = document.createElement('div');
+      bar.style.height = '28px';
+      bar.style.borderRadius = '12px';
+      bar.style.border = '1px solid var(--border-strong)';
+      this.barEl = bar;
+      this.panel.appendChild(bar);
 
-    const b = document.createElement('button');
-    b.className = 'btn btn-primary';
-    b.textContent = this.doneMap[this.mySlot] ? `정지 완료 (${this.scores[this.mySlot]}점)` : `지금 정지! (현재 ${Math.round(this.gauge)}% / 목표 ${this.target}%)`;
-    b.disabled = Boolean(this.doneMap[this.mySlot]) || this.finished;
-    this.on(b, 'click', () => this._stop());
-    this.panel.appendChild(b);
+      const b = document.createElement('button');
+      b.className = 'btn btn-primary';
+      this.on(b, 'click', () => this._stop());
+      this.btnEl = b;
+      this.panel.appendChild(b);
+    }
+    this.barEl.style.background = `linear-gradient(90deg, var(--accent) ${this.gauge}%, var(--bg-subtle) ${this.gauge}%)`;
+    const done = Boolean(this.doneMap[this.mySlot]);
+    this.btnEl.textContent = done ? `정지 완료 (${this.scores[this.mySlot]}점)` : `지금 정지! (현재 ${Math.round(this.gauge)}% / 목표 ${this.target}%)`;
+    this.btnEl.disabled = done || this.finished;
   }
 }

@@ -38,14 +38,15 @@ export class PartyStroopGame extends BaseGame {
     this.render();
   }
 
-  _claim(name, slot) {
-    if (this.finished || name !== this.ink.name) return;
-    this.scores[slot] += 1;
+  currentQ() { return this.round; }
+
+  applyAward(slot) {
+    if (this.finished) return;
+    this.scores[slot]++;
     this.updateHudScores();
     sound.play('score');
     if (this.round >= 6) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '착시 퀴즈 종료' });
+      this.finishByScore('착시 퀴즈 종료');
       return;
     }
     this.round++;
@@ -54,7 +55,7 @@ export class PartyStroopGame extends BaseGame {
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'ans') this._claim(evt.name, evt.slot);
+    if (evt) this.handleClaimEvent(evt);
   }
 
   render() {
@@ -76,8 +77,7 @@ export class PartyStroopGame extends BaseGame {
       b.textContent = c.name;
       this.on(b, 'click', () => {
         if (c.name === this.ink.name) {
-          this._claim(c.name, this.mySlot);
-          this.sendGameEvent('ans', { name: c.name, slot: this.mySlot });
+          this.claimPoint(this.round);
         } else {
           sound.play('hit');
         }
@@ -118,7 +118,7 @@ export class PartyStop777Game extends BaseGame {
     const diff = Math.abs(7.77 - elapsed);
     this.stopped[this.mySlot] = elapsed;
     this.diffs[this.mySlot] = diff;
-    this.scores[this.mySlot] = Math.max(0, Math.round(1000 - diff * 200));
+    this.scores[this.mySlot] = Math.max(0, Math.round(1000 - diff * 100));
     this.updateHudScores();
     sound.play('score');
     this.sendGameEvent('stop', { slot: this.mySlot, elapsed, diff, score: this.scores[this.mySlot] });
@@ -128,8 +128,8 @@ export class PartyStop777Game extends BaseGame {
 
   _checkDone() {
     if (this.players.every((s) => this.stopped[s] != null)) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: `우승 기록 ${this.stopped[sorted[0]].toFixed(2)}초` });
+      const best = this.computeRankings(null)[0];
+      this.finishByScore(`우승 기록 ${this.stopped[best].toFixed(2)}초`);
     }
   }
 
@@ -145,23 +145,26 @@ export class PartyStop777Game extends BaseGame {
 
   render() {
     if (!this.panel) return;
-    this.panel.innerHTML = '';
-    const el = (performance.now() - this.startAt) / 1000;
-    const disp = document.createElement('div');
-    disp.style.fontSize = '2.4rem';
-    disp.style.fontFamily = 'var(--font-mono)';
-    disp.style.textAlign = 'center';
-    disp.textContent = this.stopped[this.mySlot] != null
-      ? `${this.stopped[this.mySlot].toFixed(2)}초`
-      : el < 3.0 ? `${el.toFixed(2)}초` : '?.??초';
-    this.panel.appendChild(disp);
+    if (!this.dispEl) {
+      // 버튼을 매번 새로 만들면 누르는 도중 사라져 안 눌리므로 한 번만 만든다.
+      const disp = document.createElement('div');
+      disp.style.fontSize = '2.4rem';
+      disp.style.fontFamily = 'var(--font-mono)';
+      disp.style.textAlign = 'center';
+      this.dispEl = disp;
+      this.panel.appendChild(disp);
 
-    const b = document.createElement('button');
-    b.className = 'btn btn-primary';
-    b.textContent = this.stopped[this.mySlot] != null ? '기록 완료! 대기 중...' : '7.77초 멈추기!';
-    b.disabled = this.stopped[this.mySlot] != null || this.finished;
-    this.on(b, 'click', () => this._stop());
-    this.panel.appendChild(b);
+      const b = document.createElement('button');
+      b.className = 'btn btn-primary';
+      this.on(b, 'click', () => this._stop());
+      this.btnEl = b;
+      this.panel.appendChild(b);
+    }
+    const el = (performance.now() - this.startAt) / 1000;
+    const mine = this.stopped[this.mySlot];
+    this.dispEl.textContent = mine != null ? `${mine.toFixed(2)}초` : el < 3.0 ? `${el.toFixed(2)}초` : '?.??초';
+    this.btnEl.textContent = mine != null ? '기록 완료! 대기 중...' : '7.77초 멈추기!';
+    this.btnEl.disabled = mine != null || this.finished;
   }
 }
 
@@ -197,8 +200,7 @@ export class PartyMinorityGame extends BaseGame {
         sound.play('score');
       }
       if (this.round >= 4) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '소수결 심리전 종료' });
+        this.finishByScore('소수결 심리전 종료');
         return;
       }
       this.round++;
@@ -260,25 +262,24 @@ export class PartyGemAuctionGame extends BaseGame {
     const valid = Math.max(0, Math.min(this.coins[slot], amt));
     this.bids[slot] = valid;
     if (this.players.every((s) => this.bids[s] != null)) {
-      let best = -1, winner = null;
-      for (const s of this.players) {
-        this.coins[s] -= this.bids[s];
-        if (this.bids[s] > best) { best = this.bids[s]; winner = s; }
-      }
+      // 가장 높은 값을 부른 사람이 둘 이상이면 아무도 못 가져간다.
+      const best = Math.max(...this.players.map((s) => this.bids[s]));
+      const tops = this.players.filter((s) => this.bids[s] === best);
+      const winner = tops.length === 1 ? tops[0] : null;
+      for (const s of this.players) this.coins[s] -= this.bids[s];
       if (winner) {
         this.scores[winner] += this.gemVal;
         this.updateHudScores();
         sound.play('score');
       }
       if (this.round >= 4) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '보석 경매 종료' });
+        this.finishByScore('보석 경매 종료');
         return;
       }
       this.round++;
       this.gemVal = randInt(5, 14, this.rng);
       this.bids = {};
-      this.setBanner(`라운드 ${this.round}/4 · 보석 가치 ${this.gemVal}점`);
+      this.setBanner(`라운드 ${this.round}/4 · 보석 가치 ${this.gemVal}점 (${winner ? `직전 낙찰: ${this.getPlayerName(winner)}` : '직전은 동점이라 무효'})`);
     }
     this.render();
   }
@@ -339,6 +340,7 @@ export class PartyConnect4BingoGame extends BaseGame {
   }
 
   _drop(col, slot) {
+    if (slot !== this.players[this.turnIdx] || this.finished) return false;
     let tr = -1;
     for (let r = this.rows - 1; r >= 0; r--) {
       if (!this.board[r][col]) { tr = r; break; }
@@ -428,8 +430,7 @@ export class PartyUniqueLowestGame extends BaseGame {
         sound.play('score');
       }
       if (this.round >= 4) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '유일한 최소 숫자 종료' });
+        this.finishByScore('유일한 최소 숫자 종료');
         return;
       }
       this.round++;
@@ -584,14 +585,15 @@ export class PartyColorHuntGame extends BaseGame {
     this.render();
   }
 
-  _claim(name, slot) {
-    if (this.finished || name !== this.target.name) return;
+  currentQ() { return this.round; }
+
+  applyAward(slot) {
+    if (this.finished) return;
     this.scores[slot]++;
     this.updateHudScores();
     sound.play('score');
     if (this.round >= 5) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '색깔 헌트 종료' });
+      this.finishByScore('색깔 헌트 종료');
       return;
     }
     this.round++;
@@ -600,7 +602,7 @@ export class PartyColorHuntGame extends BaseGame {
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'hit') this._claim(evt.name, evt.slot);
+    if (evt) this.handleClaimEvent(evt);
   }
 
   render() {
@@ -623,8 +625,7 @@ export class PartyColorHuntGame extends BaseGame {
       b.style.background = t.hex;
       this.on(b, 'click', () => {
         if (t.name === this.target.name) {
-          this._claim(t.name, this.mySlot);
-          this.sendGameEvent('hit', { name: t.name, slot: this.mySlot });
+          this.claimPoint(this.round);
         } else sound.play('hit');
       });
       grid.appendChild(b);
@@ -667,14 +668,14 @@ export class PartyBingo5x5Game extends BaseGame {
     this.render();
   }
 
-  _countLines() {
+  _countLines(marked = this.marked) {
     let lines = 0;
     for (let i = 0; i < 5; i++) {
-      if ([0, 1, 2, 3, 4].every((j) => this.marked[i * 5 + j])) lines++;
-      if ([0, 1, 2, 3, 4].every((j) => this.marked[j * 5 + i])) lines++;
+      if ([0, 1, 2, 3, 4].every((j) => marked[i * 5 + j])) lines++;
+      if ([0, 1, 2, 3, 4].every((j) => marked[j * 5 + i])) lines++;
     }
-    if ([0, 6, 12, 18, 24].every((i) => this.marked[i])) lines++;
-    if ([4, 8, 12, 16, 20].every((i) => this.marked[i])) lines++;
+    if ([0, 6, 12, 18, 24].every((i) => marked[i])) lines++;
+    if ([4, 8, 12, 16, 20].every((i) => marked[i])) lines++;
     return lines;
   }
 
@@ -754,8 +755,7 @@ export class PartyDiceBattleGame extends BaseGame {
     sound.play('score');
     if (this.players.every((s) => this.rolls[s] != null)) {
       if (this.round >= 5) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '주사위 배틀 종료' });
+        this.finishByScore('주사위 배틀 종료');
         return;
       }
       this.round++;
@@ -815,18 +815,17 @@ export class PartyHighCardGame extends BaseGame {
       if (idx >= 0) this.hand.splice(idx, 1);
     }
     if (this.players.every((s) => this.plays[s] != null)) {
-      let best = -1, winner = null;
-      for (const s of this.players) {
-        if (this.plays[s] > best) { best = this.plays[s]; winner = s; }
-      }
+      // 가장 높은 카드가 겹치면 아무도 점수를 얻지 못한다.
+      const best = Math.max(...this.players.map((s) => this.plays[s]));
+      const tops = this.players.filter((s) => this.plays[s] === best);
+      const winner = tops.length === 1 ? tops[0] : null;
       if (winner) {
         this.scores[winner]++;
         this.updateHudScores();
         sound.play('score');
       }
       if (this.round >= 5) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '하이카드 심리전 종료' });
+        this.finishByScore('하이카드 심리전 종료');
         return;
       }
       this.round++;
@@ -885,17 +884,17 @@ export class PartyTreasureDigGame extends BaseGame {
   }
 
   _dig(idx, slot) {
-    if (this.opened[idx] || this.finished) return false;
+    if (slot !== this.players[this.turnIdx] || this.opened[idx] || this.finished) return false;
     this.opened[idx] = true;
     const val = this.cells[idx];
     this.scores[slot] = Math.max(0, (this.scores[slot] || 0) + val);
     this.updateHudScores();
     sound.play(val > 0 ? 'score' : 'hit');
     const openedCount = this.opened.filter(Boolean).length;
-    if (openedCount >= Math.min(16, this.cells.length)) {
-      const sorted = this.computeRankings(null);
+    // 모두 같은 횟수만큼 파도록 (3명이면 15칸, 4명이면 16칸)
+    if (openedCount >= 16 - (16 % this.players.length)) {
       this.render();
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '보물섬 발굴 종료' });
+      this.finishByScore('보물섬 발굴 종료');
       return true;
     }
     this.turnIdx = (this.turnIdx + 1) % this.players.length;
@@ -954,8 +953,7 @@ export class PartyMysteryBoxGame extends BaseGame {
     sound.play(this.rewards[idx] > 0 ? 'score' : 'hit');
     if (this.players.every((s) => this.picks[s] != null)) {
       if (this.round >= 4) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '미스터리 박스 종료' });
+        this.finishByScore('미스터리 박스 종료');
         return;
       }
       this.round++;
@@ -1025,10 +1023,9 @@ export class PartyLiarVoteGame extends BaseGame {
         this.scores[this.liarSlot] = 2;
       }
       this.updateHudScores();
-      const sorted = this.computeRankings(null);
+      // 라이어를 잡으면 나머지 모두가 함께 이긴다.
       this.finishGame({
-        winnerSlot: sorted[0],
-        rankings: sorted,
+        winnerSlots: this.players.filter((s) => (s === this.liarSlot) !== caught),
         reason: caught ? `라이어(${this.getPlayerName(this.liarSlot)}) 검거!` : `라이어(${this.getPlayerName(this.liarSlot)}) 생존 성공!`
       });
     }
@@ -1096,8 +1093,7 @@ export class PartySplitStealGame extends BaseGame {
       this.updateHudScores();
       sound.play('score');
       if (this.round >= 4) {
-        const sorted = this.computeRankings(null);
-        this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '나눔과 배신 종료' });
+        this.finishByScore('나눔과 배신 종료');
         return;
       }
       this.round++;
@@ -1154,14 +1150,15 @@ export class PartyHiddenEmojiGame extends BaseGame {
     this.render();
   }
 
-  _claim(idx, slot) {
-    if (this.finished || idx !== this.oddIdx) return;
+  currentQ() { return this.round; }
+
+  applyAward(slot) {
+    if (this.finished) return;
     this.scores[slot]++;
     this.updateHudScores();
     sound.play('score');
     if (this.round >= 5) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '숨은 이모지 찾기 종료' });
+      this.finishByScore('숨은 이모지 찾기 종료');
       return;
     }
     this.round++;
@@ -1170,7 +1167,7 @@ export class PartyHiddenEmojiGame extends BaseGame {
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'found') this._claim(evt.idx, evt.slot);
+    if (evt) this.handleClaimEvent(evt);
   }
 
   render() {
@@ -1187,8 +1184,7 @@ export class PartyHiddenEmojiGame extends BaseGame {
       b.textContent = em;
       this.on(b, 'click', () => {
         if (idx === this.oddIdx) {
-          this._claim(idx, this.mySlot);
-          this.sendGameEvent('found', { idx, slot: this.mySlot });
+          this.claimPoint(this.round);
         } else sound.play('hit');
       });
       grid.appendChild(b);
@@ -1277,22 +1273,23 @@ export class PartyChosungQuizGame extends BaseGame {
     this.render();
   }
 
-  _solved(slot) {
+  currentQ() { return this.idx; }
+
+  applyAward(slot) {
     if (this.finished) return;
     this.scores[slot]++;
     this.updateHudScores();
     sound.play('score');
     this.idx++;
     if (this.idx >= 4) {
-      const sorted = this.computeRankings(null);
-      this.finishGame({ winnerSlot: sorted[0], rankings: sorted, reason: '초성 퀴즈 종료' });
+      this.finishByScore('초성 퀴즈 종료');
       return;
     }
     this.render();
   }
 
   onRemoteEvent(evt) {
-    if (evt?.actionType === 'ok') this._solved(evt.slot);
+    if (evt) this.handleClaimEvent(evt);
   }
 
   render() {
@@ -1313,8 +1310,7 @@ export class PartyChosungQuizGame extends BaseGame {
     this.on(inp, 'input', () => {
       if (this.finished) return;
       if (inp.value.trim() === cur.a) {
-        this._solved(this.mySlot);
-        this.sendGameEvent('ok', { slot: this.mySlot });
+        this.claimPoint(this.idx);
       }
     });
     this.panel.appendChild(inp);

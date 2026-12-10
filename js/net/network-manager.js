@@ -73,6 +73,17 @@ export class NetworkManager extends EventTarget {
     this._pollingInFlight = false;
     this._pollPending = false;
     this._lastRtFallbackAt = 0;
+    this._rtInFlight = false;
+    this._lastRt = {}; // slot -> 마지막으로 받은 실시간 위치 번호
+    this._outbox = []; // 서버로 보낼 사건 (순서대로 하나씩 보냄)
+    this._pumping = false;
+    this._evtPrefix = Math.random().toString(36).slice(2, 8);
+    this._evtNo = 0;
+    this._evtViaRtc = false;
+    this._rtcSent = [];
+    this._seenEvtIds = new Set();
+    this._pendingSignals = [];
+    this._qmRun = 0;
 
     this._onBcMessage = (e) => {
       if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
@@ -91,6 +102,22 @@ export class NetworkManager extends EventTarget {
       window.addEventListener('storage', (e) => {
         if (this.room && e.key === `duel_arena_room_${this.room.code}`) {
           this.pollNow();
+        }
+      });
+    }
+
+    if (typeof window !== 'undefined') {
+      // 경기 중에 탭을 닫거나 새로고침하면 상대가 기다리지 않도록 바로 알린다.
+      window.addEventListener('pagehide', () => {
+        if (!this.room || !this.slot) return;
+        if (this.room.phase !== 'playing' && this.room.phase !== 'countdown') return;
+        const body = { code: this.room.code, clientId: this.clientId, slot: this.slot };
+        if (this.isLocalMode) {
+          this.transport.request('leave_room', body);
+        } else {
+          try {
+            navigator.sendBeacon(this.transport.url, JSON.stringify({ action: 'leave_room', ...body }));
+          } catch (_) {}
         }
       });
     }
@@ -489,41 +516,63 @@ export class NetworkManager extends EventTarget {
   startQuickMatch(nickname, onMatched, onError) {
     this.stopQuickMatch();
     this.setNickname(nickname);
+    const run = ++this._qmRun;
+    let inFlight = false;
     const pollQm = async () => {
+      if (run !== this._qmRun || inFlight) return; // 요청이 겹치지 않게 한 번에 하나만
+      inFlight = true;
+      let res;
       try {
-        const res = await this.transport.request('quick_match', {
+        res = await this.transport.request('quick_match', {
           clientId: this.clientId,
           token: this.authToken,
           adminToken: this.adminToken,
           userId: this.currentUser?.id || null,
           nickname: this.nickname || this.currentUser?.nickname || '도전자'
         });
-        if (!res.ok) {
-          this.stopQuickMatch();
-          if (onError) onError(res.message || '빠른 매칭 오류');
-          return;
-        }
-        if (res.matched && res.room) {
-          this.stopQuickMatch();
-          this._enterRoomState(res);
-          if (onMatched) onMatched(res);
-        }
       } catch (err) {
-        this.stopQuickMatch();
-        if (onError) onError(String(err));
+        res = { ok: false, message: '서버에 연결하지 못했습니다.' };
       }
+      inFlight = false;
+      if (run !== this._qmRun) {
+        // 취소한 뒤에 도착한 응답: 화면을 옮기지 않고, 그 사이 다시 줄 선 것도 취소한다.
+        if (res.ok && !this.qmPollFn) this._cancelQuickMatch();
+        return;
+      }
+      if (!res.ok) {
+        this._endQuickMatch();
+        if (onError) onError(res.message || '빠른 매칭 오류');
+        return;
+      }
+      if (res.matched && res.room) {
+        this._endQuickMatch();
+        this._enterRoomState(res);
+        if (onMatched) onMatched(res);
+        return;
+      }
+      this.qmTimer = setTimeout(pollQm, 500);
     };
     this.qmPollFn = pollQm;
     pollQm();
-    this.qmTimer = setInterval(pollQm, 500);
+  }
+
+  _endQuickMatch() {
+    this._qmRun++;
+    this.qmPollFn = null;
+    if (this.qmTimer) {
+      clearTimeout(this.qmTimer);
+      this.qmTimer = null;
+    }
+  }
+
+  _cancelQuickMatch() {
+    this.transport.request('quick_cancel', { clientId: this.clientId }).catch(() => {});
   }
 
   stopQuickMatch() {
-    this.qmPollFn = null;
-    if (this.qmTimer) {
-      clearInterval(this.qmTimer);
-      this.qmTimer = null;
-    }
+    const wasWaiting = Boolean(this.qmPollFn);
+    this._endQuickMatch();
+    if (wasWaiting) this._cancelQuickMatch();
   }
 
   _enterRoomState(res) {
@@ -532,6 +581,9 @@ export class NetworkManager extends EventTarget {
     this.lastSignalId = 0;
     this.lastVersion = res.room.version || 1;
     this.seenSeqs.clear();
+    this._seenEvtIds.clear();
+    this._lastRt = {};
+    this._pendingSignals = [];
     this._updateServerClock(res.serverTime);
     this._applyRoomSnapshot(res.room);
     this.startPolling();
@@ -612,16 +664,21 @@ export class NetworkManager extends EventTarget {
               this.seenSeqs.delete(first);
             }
             this.lastSeq = evt.seq;
-            this._emit('event', evt);
+            if (evt.type === 'game_evt') this._emitGameEvent(evt.fromSlot, evt.payload);
+            else this._emit('event', evt);
+            if (!this.room) return;
           }
+        }
+        for (const [from, rt] of Object.entries(res.rt || {})) {
+          if (from === this.slot || !rt || rt.n <= (this._lastRt[from] || 0)) continue;
+          this._lastRt[from] = rt.n;
+          this._emit('event', { type: 'rt_delta', fromSlot: from, payload: rt.payload });
         }
         if (Array.isArray(res.rtcSignals)) {
           for (const sig of res.rtcSignals) {
             if (sig.id > this.lastSignalId) {
               this.lastSignalId = sig.id;
-              if (this.rtc) {
-                this.rtc.handleSignal(sig.fromSlot, sig.signal);
-              }
+              this._handleSignal(sig);
             }
           }
         }
@@ -646,8 +703,12 @@ export class NetworkManager extends EventTarget {
   async _rejoinRoom() {
     const code = this.room?.code;
     if (!code) return;
-    const res = await this.joinRoom(code, this.nickname);
-    if (res.ok) return;
+    const res = await this.joinRoom(code, this.nickname).catch(() => null);
+    if (!res) return; // 인터넷이 잠깐 끊긴 것. 다음 확인 때 다시 시도
+    if (res.ok) {
+      this._emit('rejoined', {});
+      return;
+    }
     this.closeRtc();
     this.stopPolling();
     this.room = null;
@@ -689,21 +750,93 @@ export class NetworkManager extends EventTarget {
     return res;
   }
 
-  async sendEvent(type, payload = {}) {
-    if (!this.room || !this.slot) return { ok: false };
-    const res = await this.transport.request('push_event', {
-      code: this.room.code,
-      clientId: this.clientId,
-      slot: this.slot,
-      type,
-      payload
+  /**
+   * 사건을 서버로 보낸다. 먼저 누른 것이 먼저 도착하도록 한 번에 하나씩 보내고,
+   * 실패하면 다시 시도하며, 밀린 게임 사건은 한 번에 묶어서 보낸다.
+   */
+  sendEvent(type, payload = {}) {
+    if (!this.room || !this.slot) return Promise.resolve({ ok: false });
+    return new Promise((resolve) => {
+      this._outbox.push({ type, payload, resolve, code: this.room.code, tries: 0 });
+      this._pumpOutbox();
     });
-    if (res.ok && res.room) {
-      this._updateServerClock(res.serverTime);
-      this._applyRoomSnapshot(res.room, res.mySlot);
-      this.pollNow();
+  }
+
+  async _pumpOutbox() {
+    if (this._pumping) return;
+    this._pumping = true;
+    try {
+      while (this._outbox.length) {
+        const head = this._outbox[0];
+        if (!this.room || !this.slot || head.code !== this.room.code) {
+          this._outbox.shift();
+          head.resolve({ ok: false });
+          continue;
+        }
+        let count = 1;
+        if (head.type === 'game_evt') {
+          while (count < 20 && this._outbox[count]?.type === 'game_evt' && this._outbox[count].code === head.code) count++;
+        }
+        const payload = count === 1
+          ? head.payload
+          : { batch: this._outbox.slice(0, count).map((x) => x.payload) };
+        let res;
+        try {
+          res = await this.transport.request('push_event', {
+            code: head.code,
+            clientId: this.clientId,
+            slot: this.slot,
+            type: head.type,
+            payload
+          });
+        } catch (_) {
+          res = { ok: false, error: 'NETWORK_ERROR', message: '서버에 연결하지 못했습니다.' };
+        }
+        if (!res.ok && ['NETWORK_ERROR', 'LOCK_TIMEOUT', 'PARSE_ERROR', 'SERVER_ERROR'].includes(res.error) && head.tries < 6) {
+          head.tries++;
+          await new Promise((r) => setTimeout(r, 250 * head.tries));
+          continue;
+        }
+        const sent = this._outbox.splice(0, count);
+        if (res.ok && res.room && this.room && res.room.code === this.room.code) {
+          this._updateServerClock(res.serverTime);
+          this._applyRoomSnapshot(res.room, res.mySlot);
+          this.pollNow();
+        }
+        for (const item of sent) item.resolve(res);
+      }
+    } finally {
+      this._pumping = false;
     }
-    return res;
+  }
+
+  /** 게임 속 한 수·점수. 직접 연결(WebRTC)이 되어 있으면 서버를 거치지 않고 바로 보낸다. */
+  sendGameEvent(payload) {
+    const p = { ...payload, _n: `${this._evtPrefix}${++this._evtNo}` };
+    if (this._evtViaRtc && this.rtc) {
+      this._rtcSent.push(p);
+      if (this._rtcSent.length > 60) this._rtcSent.shift();
+      if (this.rtc.sendEvent(p)) return Promise.resolve({ ok: true });
+    }
+    return this.sendEvent('game_evt', p);
+  }
+
+  /** 한 라운드 동안은 한 가지 길로만 보내야 순서가 섞이지 않는다. 라운드를 시작할 때 정한다. */
+  beginRound() {
+    this._rtcSent = [];
+    this._evtViaRtc = this.rtcMode === 'webrtc';
+  }
+
+  _emitGameEvent(fromSlot, payload) {
+    const id = payload?._n ? `${fromSlot}:${payload._n}` : '';
+    if (id) {
+      if (this._seenEvtIds.has(id)) return;
+      this._seenEvtIds.add(id);
+      if (this._seenEvtIds.size > 1500) {
+        this._seenEvtIds.delete(this._seenEvtIds.values().next().value);
+      }
+    }
+    this._emit('event', { type: 'game_evt', fromSlot, payload });
   }
 
   async leaveRoom() {
@@ -713,6 +846,7 @@ export class NetworkManager extends EventTarget {
     this.stopPolling();
     this.room = null;
     this.slot = null;
+    this._outbox.splice(0).forEach((x) => x.resolve({ ok: false }));
     if (code && slot) {
       try {
         await this.transport.request('leave_room', { code, clientId: this.clientId, slot });
@@ -735,7 +869,8 @@ export class NetworkManager extends EventTarget {
     return this.sendEvent('rematch_vote', {});
   }
 
-  startRtcSession(onRealtimeData) {
+  /** sid: 경기마다 다른 번호. 지난 경기의 연결 신호가 섞이지 않게 한다. */
+  startRtcSession(sid, onRealtimeData) {
     this.closeRtc();
     if (!this.room || !this.slot) return;
     const isHost = this.slot === 'host';
@@ -748,7 +883,7 @@ export class NetworkManager extends EventTarget {
     }
 
     this.rtcMode = 'connecting';
-    this.rtc = new RtcMesh({
+    const rtc = new RtcMesh({
       mySlot: this.slot,
       isHost,
       peerSlots,
@@ -759,18 +894,40 @@ export class NetworkManager extends EventTarget {
           clientId: this.clientId,
           slot: this.slot,
           toSlot,
-          signal
+          signal: { ...signal, sid }
         }).catch(() => {});
       },
       onData: (fromSlot, msg) => {
         onRealtimeData(fromSlot, msg);
       },
+      onEvent: (fromSlot, payload) => {
+        this._emitGameEvent(fromSlot, payload);
+      },
       onStatusChange: (mode) => {
+        if (this.rtc !== rtc) return;
         this.rtcMode = mode;
+        if (mode === 'gas-fallback' && this._evtViaRtc) {
+          // 직접 연결이 끊김: 못 받았을 수 있는 최근 사건을 서버로 다시 보낸다. (받은 쪽이 중복을 거름)
+          this._evtViaRtc = false;
+          this._rtcSent.splice(0).forEach((p) => this.sendEvent('game_evt', p));
+        }
         this._emit('ping', { text: this.getPingText() });
       }
     });
-    this.rtc.start();
+    rtc.sid = sid;
+    this.rtc = rtc;
+    rtc.start();
+    this._pendingSignals.splice(0).forEach((sig) => this._handleSignal(sig));
+  }
+
+  _handleSignal(sig) {
+    const sid = sig.signal?.sid;
+    if (this.rtc && this.rtc.sid === sid) {
+      this.rtc.handleSignal(sig.fromSlot, sig.signal);
+    } else {
+      this._pendingSignals.push(sig);
+      if (this._pendingSignals.length > 80) this._pendingSignals.shift();
+    }
   }
 
   sendRealtime(payload, targetSlot = null) {
@@ -790,8 +947,16 @@ export class NetworkManager extends EventTarget {
     }
     const now = Date.now();
     if (now - this._lastRtFallbackAt < 180) return false;
+    if (this._rtInFlight || !this.room || !this.slot) return false;
     this._lastRtFallbackAt = now;
-    this.sendEvent('rt_delta', payload).catch(() => {});
+    this._rtInFlight = true;
+    this.transport.request('push_event', {
+      code: this.room.code,
+      clientId: this.clientId,
+      slot: this.slot,
+      type: 'rt_delta',
+      payload
+    }).catch(() => {}).then(() => { this._rtInFlight = false; });
     return false;
   }
 
@@ -801,5 +966,6 @@ export class NetworkManager extends EventTarget {
       this.rtc = null;
     }
     this.rtcMode = 'idle';
+    this._evtViaRtc = false;
   }
 }

@@ -18,7 +18,8 @@ const DB_MATCHES_KEY = 'DUEL_LOCAL_DB_MATCHES';
 const DB_SYSTEM_KEY = 'DUEL_LOCAL_DB_SYSTEM';
 const ADM_PASS_KEY = 'DUEL_LOCAL_ADM_PASS';
 const GHOST_TIMEOUT_MS = 25000;
-const QM_STALE_MS = 30000;
+const GAME_GHOST_TIMEOUT_MS = 30000; // 경기 중 이 시간 동안 소식이 없으면 나간 것으로 처리
+const QM_STALE_MS = 8000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const SLOTS_BY_MAX = {
@@ -269,15 +270,18 @@ export class LocalTransport {
     }
   }
 
+  _isInMatch(room) {
+    return room.phase === 'playing' || room.phase === 'countdown';
+  }
+
   _pruneGhosts(room, now) {
-    if (room.phase === 'playing' || room.phase === 'countdown') return false;
     let changed = false;
     const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
     for (const s of slots) {
       const p = room.players[s];
-      if (p && now - p.lastSeen > GHOST_TIMEOUT_MS) {
-        delete room.players[s];
-        if (room.rematchVotes) delete room.rematchVotes[s];
+      const limit = this._isInMatch(room) ? GAME_GHOST_TIMEOUT_MS : GHOST_TIMEOUT_MS;
+      if (p && now - p.lastSeen > limit) {
+        this._removePlayer(room, s, now);
         changed = true;
       }
     }
@@ -288,7 +292,54 @@ export class LocalTransport {
     return changed;
   }
 
-  _recordMatchStats(room, winnerSlot, reason) {
+  /** 참가자를 방에서 뺀다. 경기 중이었다면 경기도 함께 끝낸다. */
+  _removePlayer(room, slot, now) {
+    if (!room.players[slot]) return;
+    const nickname = room.players[slot].nickname;
+    if (this._isInMatch(room)) this._abortMatch(room, slot, now, true);
+    delete room.players[slot];
+    if (room.rematchVotes) delete room.rematchVotes[slot];
+    // 나간 사람의 누적 승수와 연승은 다음에 그 자리에 앉는 사람에게 넘어가지 않는다.
+    if (room.seriesScores) delete room.seriesScores[slot];
+    if (room.streak && room.streak.slot === slot) room.streak = { slot: null, count: 0 };
+    this._appendEvent(room, slot, 'player_left', { slot, nickname });
+  }
+
+  _addSeriesWins(room, winners) {
+    for (const w of winners) room.seriesScores[w] = (room.seriesScores[w] || 0) + 1;
+    if (winners.length === 1) {
+      if (room.streak && room.streak.slot === winners[0]) room.streak.count += 1;
+      else room.streak = { slot: winners[0], count: 1 };
+    } else if (winners.length > 1) {
+      room.streak = { slot: null, count: 0 };
+    }
+  }
+
+  /** 경기 중 퇴장·기권: 2인 경기는 남은 사람이 이기고, 3·4인 경기는 승자 없이 끝난다. */
+  _abortMatch(room, leaverSlot, now, gone) {
+    let winnerSlot = null;
+    if (room.maxPlayers === 2) {
+      const other = leaverSlot === 'host' ? 'guest' : 'host';
+      if (room.players[other]) winnerSlot = other;
+    }
+    const startedAt = room.matchStartedAt || 0;
+    room.matchStartedAt = 0;
+    if (winnerSlot && startedAt) {
+      this._addSeriesWins(room, [winnerSlot]);
+      if (now - startedAt >= 4000) this._recordMatchStats(room, [winnerSlot], '상대 기권');
+    }
+    room.phase = 'lobby';
+    room.rematchVotes = {};
+    for (const [s, p] of Object.entries(room.players)) p.ready = s === 'host';
+    this._appendEvent(room, leaverSlot, 'match_aborted', {
+      leftSlot: leaverSlot,
+      nickname: room.players[leaverSlot]?.nickname || '',
+      winnerSlot,
+      gone: Boolean(gone)
+    });
+  }
+
+  _recordMatchStats(room, winners, reason) {
     const players = room.players || {};
     const slots = Object.keys(players);
     if (!slots.some((s) => players[s]?.userId)) return;
@@ -301,8 +352,8 @@ export class LocalTransport {
     for (const s of slots) {
       const p = players[s];
       if (!p) continue;
-      const isWin = Boolean(winnerSlot && s === winnerSlot);
-      const isDraw = !winnerSlot;
+      const isWin = winners.includes(s);
+      const isDraw = winners.length === 0;
       participants.push({ slot: s, userId: p.userId || null, nickname: p.nickname, win: isWin });
       const u = p.userId ? userMap.get(p.userId) : null;
       if (u) {
@@ -334,8 +385,8 @@ export class LocalTransport {
       code: room.code,
       maxPlayers: room.maxPlayers,
       gameId: room.settings?.gameId || 'omok',
-      winnerSlot: winnerSlot || null,
-      winnerName: (winnerSlot && players[winnerSlot]) ? players[winnerSlot].nickname : null,
+      winnerSlot: winners[0] || null,
+      winnerName: winners.map((w) => players[w]?.nickname || w).join(', ') || null,
       reason: reason || '',
       participants
     });
@@ -874,11 +925,8 @@ export class LocalTransport {
         const room = this._getRoom(code);
         if (!room) return { ok: true, serverTime: now };
         const slot = String(body.slot || '');
-        if (room.players[slot]) {
-          delete room.players[slot];
-          if (room.rematchVotes) delete room.rematchVotes[slot];
-          this._appendEvent(room, slot, 'player_left', { slot });
-        }
+        if (body.clientId) this._remove(QM_MATCH_PREFIX + body.clientId);
+        this._removePlayer(room, slot, now);
         if (Object.keys(room.players).length === 0) {
           this._remove(PREFIX + code);
           this._trackActiveRoom(code, false);
@@ -912,35 +960,49 @@ export class LocalTransport {
         const payload = body.payload || {};
         if (room.players[fromSlot]) room.players[fromSlot].lastSeen = now;
 
+        const inMatch = this._isInMatch(room);
+        const plain = () => ({ ok: true, seq: room.seq, room: this._sanitizeRoom(room), serverTime: now });
+        // 경기 도중 기권하거나, 방장이 경기 중에 대기실로 돌아가면 기권으로 처리한다.
+        if (type === 'match_leave' || (type === 'phase_change' && payload.phase === 'lobby' && inMatch)) {
+          if (inMatch) {
+            this._abortMatch(room, fromSlot, now, false);
+            this._saveRoom(room);
+          }
+          return plain();
+        }
+        // 이미 끝난 경기에서 뒤늦게 도착한 '경기 중' 알림·결과는 무시한다.
+        if (type === 'phase_change' && payload.phase === 'playing' && !inMatch) return plain();
+        if (type === 'round_result' && !room.matchStartedAt) return plain();
+
         if (type === 'phase_change' && payload.phase) {
           room.phase = String(payload.phase);
           if (room.phase !== 'result') room.rematchVotes = {};
         }
         if (type === 'start_match') {
+          room.matchStartedAt = now;
           room.phase = 'countdown';
           room.rematchVotes = {};
         }
         if (type === 'round_result' && payload) {
-          if (payload.winnerSlot) {
-            room.seriesScores[payload.winnerSlot] = (room.seriesScores[payload.winnerSlot] || 0) + 1;
-            if (room.streak && room.streak.slot === payload.winnerSlot) {
-              room.streak.count += 1;
-            } else {
-              room.streak = { slot: payload.winnerSlot, count: 1 };
-            }
-          }
+          const winners = Array.isArray(payload.winnerSlots) ? payload.winnerSlots
+            : payload.winnerSlot ? [payload.winnerSlot] : [];
+          room.matchStartedAt = 0;
+          this._addSeriesWins(room, winners);
           room.phase = payload.phase ? String(payload.phase) : 'result';
-          this._recordMatchStats(room, payload.winnerSlot || null, payload.reason || '');
+          this._recordMatchStats(room, winners, payload.reason || '');
         }
 
-        const evt = this._appendEvent(room, fromSlot, type, payload);
+        let evt = { seq: room.seq };
+        const items = type === 'game_evt' && Array.isArray(payload.batch) ? payload.batch : [payload];
+        for (const item of items) evt = this._appendEvent(room, fromSlot, type, item);
 
         if (type === 'rematch_vote') {
           room.rematchVotes = room.rematchVotes || {};
           room.rematchVotes[fromSlot] = true;
           const active = Object.keys(room.players);
-          if (active.length > 0 && active.every((s) => Boolean(room.rematchVotes[s]))) {
+          if (active.length === room.maxPlayers && active.every((s) => Boolean(room.rematchVotes[s]))) {
             room.rematchVotes = {};
+            room.matchStartedAt = now;
             room.phase = 'countdown';
             this._appendEvent(room, 'system', 'rematch_approved', {
               roundToken: `${now}_${room.seq}`,
@@ -972,9 +1034,10 @@ export class LocalTransport {
         const userId = body.userId || null;
         const existing = this._load(QM_MATCH_PREFIX + clientId);
         if (existing) {
-          this._remove(QM_MATCH_PREFIX + clientId);
           const r = this._getRoom(existing.code);
-          if (r) return { ok: true, matched: true, slot: existing.slot, room: this._sanitizeRoom(r), serverTime: now };
+          const seat = r ? Object.keys(r.players).find((s) => r.players[s].clientId === clientId) : null;
+          if (seat) return { ok: true, matched: true, slot: seat, room: this._sanitizeRoom(r), serverTime: now };
+          this._remove(QM_MATCH_PREFIX + clientId);
         }
         const queue = (this._load(QM_KEY) || []).filter((q) => now - q.ts <= QM_STALE_MS && q.clientId !== clientId);
         if (queue.length > 0) {
@@ -993,7 +1056,8 @@ export class LocalTransport {
           room.seriesScores.guest = 0;
           this._appendEvent(room, 'guest', 'player_joined', { slot: 'guest', nickname });
           this._saveRoom(room);
-          this._save(QM_MATCH_PREFIX + partner.clientId, { code: room.code, slot: 'host', ts: now });
+          this._save(QM_MATCH_PREFIX + partner.clientId, { code: room.code, ts: now });
+          this._save(QM_MATCH_PREFIX + clientId, { code: room.code, ts: now });
           if (this.channel) {
             try { this.channel.postMessage({ type: 'qm_changed' }); } catch (_) {}
           }
@@ -1002,6 +1066,19 @@ export class LocalTransport {
         queue.push({ clientId, userId, nickname, ts: now });
         this._save(QM_KEY, queue);
         return { ok: true, matched: false, waiting: true, serverTime: now };
+      }
+
+      case 'quick_cancel': {
+        const clientId = String(body.clientId || '');
+        this._save(QM_KEY, (this._load(QM_KEY) || []).filter((q) => q.clientId !== clientId));
+        const match = this._load(QM_MATCH_PREFIX + clientId);
+        if (match) {
+          this._remove(QM_MATCH_PREFIX + clientId);
+          const r = this._getRoom(match.code);
+          const seat = r ? Object.keys(r.players).find((s) => r.players[s].clientId === clientId) : null;
+          if (seat) await this.request('leave_room', { code: match.code, clientId, slot: seat });
+        }
+        return { ok: true, serverTime: now };
       }
 
       case 'rtc_signal': {

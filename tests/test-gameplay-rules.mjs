@@ -4,6 +4,9 @@
 
 import assert from 'node:assert/strict';
 import { AirHockeyGame, PongGame } from '../js/games/engines/two-player-arcade.js';
+import { createGameInstance } from '../js/games/registry.js';
+import { GAME_BY_ID } from '../js/games/catalog.js';
+import { AiBotRunner } from '../js/games/ai-bot.js';
 import { LocalTransport } from '../js/net/transport-local.js';
 
 function createMinimalCtx(meta) {
@@ -56,6 +59,43 @@ function createMinimalCtx(meta) {
   };
 }
 
+/** 같은 게임을 하는 여러 사람을 만들고, 한 명의 행동을 나머지에게 전달한다. */
+function makeTable(id, count = 2) {
+  const players = ['host', 'guest', 'guest2', 'guest3'].slice(0, count);
+  const games = {};
+  const results = {};
+  const queue = [];
+  for (const slot of players) {
+    const { ctx } = createMinimalCtx(GAME_BY_ID.get(id));
+    games[slot] = createGameInstance(id, {
+      ...ctx,
+      mySlot: slot,
+      players,
+      seed: 'TABLE',
+      room: { code: 'T', maxPlayers: count, players: Object.fromEntries(players.map((s) => [s, { nickname: s }])) },
+      sendGameEvent: (p) => queue.push([slot, JSON.parse(JSON.stringify(p))]),
+      onFinish: (r) => { results[slot] = r; }
+    });
+  }
+  for (const s of players) {
+    games[s].init();
+    games[s].started = true;
+    games[s].render = () => {};
+  }
+  return {
+    games, results, players, queue,
+    async deliver() {
+      while (queue.length) {
+        const [from, p] = queue.shift();
+        for (const s of players) if (s !== from) games[s].onRemoteEvent({ ...p, fromSlot: from });
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+    close() { for (const s of players) games[s].destroy(); }
+  };
+}
+
 export async function runGameplayRuleTests() {
   let passed = 0;
 
@@ -64,6 +104,7 @@ export async function runGameplayRuleTests() {
     const { ctx, listeners } = createMinimalCtx({ id: 'air-hockey', name: '에어하키', category: 'arcade' });
     const game = new AirHockeyGame(ctx);
     game.init();
+    game.started = true;
     assert.equal(game.friction, 0.997, '에어하키 초저마찰 계수는 0.997이어야 함');
     const initX = game.pads.host.x;
     const initY = game.pads.host.y;
@@ -126,11 +167,91 @@ export async function runGameplayRuleTests() {
     assert.equal(j3.error, 'ROOM_FULL');
 
     // 승패 기록 후 3명 재대결 투표 -> 누적 점수 유지
+    await lt.request('push_event', { code, slot: 'host', type: 'start_match', payload: {} });
     await lt.request('push_event', { code, slot: 'host', type: 'round_result', payload: { winnerSlot: 'guest2' } });
     await lt.request('push_event', { code, slot: 'guest', type: 'rematch_vote', payload: {} });
     await lt.request('push_event', { code, slot: 'guest2', type: 'rematch_vote', payload: {} });
     const fin = await lt.request('push_event', { code, slot: 'host', type: 'rematch_vote', payload: {} });
     assert.equal(fin.room.seriesScores.guest2, 1, '재대결 이후에도 누적 승수가 유지되어야 함');
+    lt.close();
+    passed++;
+  }
+
+  // 4. 동점이면 방장이 이기는 것이 아니라 무승부/공동 우승
+  {
+    const t = makeTable('math-3p', 3);
+    const g = t.games.host;
+    g.scores = { host: 2, guest: 5, guest2: 5 };
+    g.finishByScore('시험');
+    await t.deliver();
+    assert.deepEqual(t.results.host.winnerSlots, ['guest', 'guest2'], '동점자는 공동 우승이어야 함');
+    const g2 = t.games.guest;
+    g2.scores = { host: 5, guest: 5, guest2: 5 };
+    g2.finishByScore('시험');
+    await t.deliver();
+    assert.deepEqual(t.results.guest.winnerSlots, [], '모두 동점이면 무승부여야 함');
+    t.close();
+    passed++;
+  }
+
+  // 5. 먼저 맞히기: 두 사람이 거의 동시에 맞혀도 한 사람만 1점, 양쪽 점수판이 같다
+  {
+    const t = makeTable('math-2p');
+    t.games.guest.claimPoint(0);
+    t.games.host.claimPoint(0);
+    await t.deliver();
+    for (const s of t.players) {
+      assert.equal(t.games[s].qIdx, 1, '문제는 한 번만 넘어가야 함');
+      assert.deepEqual(t.games[s].scores, { host: 1, guest: 0 }, '방장이 정한 한 사람만 점수를 얻어야 함');
+    }
+    t.close();
+    passed++;
+  }
+
+  // 6. 해전: 쏘면 양쪽이 같은 결과를 보고 차례가 넘어간다
+  {
+    const t = makeTable('battleship');
+    const { host, guest } = t.games;
+    const cell = guest.myShips.flat().indexOf(1);
+    const r = Math.floor(cell / 6), c = cell % 6;
+    host.waiting = true;
+    host.sendGameEvent('fire', { r, c, slot: 'host' });
+    await t.deliver();
+    assert.equal(host.oppHits[r][c], 2, '쏜 쪽에 명중이 보여야 함');
+    assert.equal(guest.myDamaged[r][c], 2, '맞은 쪽에도 명중이 기록되어야 함');
+    assert.equal(host.turn, 'guest');
+    assert.equal(guest.turn, 'guest');
+    t.close();
+    passed++;
+  }
+
+  // 7. AI 숫자야구: 내 추리에 답하고 게임이 이어진다
+  {
+    const t = makeTable('number-baseball');
+    const g = t.games.host;
+    const bot = new AiBotRunner({ game: g, meta: GAME_BY_ID.get('number-baseball'), players: t.players, difficulty: 'normal' });
+    bot.lc.setTimeout = (fn) => fn();
+    const secret = bot._baseball().secret;
+    assert.equal(new Set(secret).size, 3, 'AI의 비밀 숫자는 서로 다른 세 숫자여야 함');
+    let answer = null;
+    g.onRemoteEvent = (evt) => { answer = evt; };
+    bot.onPlayerEvent({ actionType: 'guess', guess: secret, slot: 'host' });
+    assert.equal(answer?.strike, 3, 'AI 숫자를 맞히면 3스트라이크라고 답해야 함');
+    bot.stop();
+    t.close();
+    passed++;
+  }
+
+  // 8. 경기 중 한 명이 나가면 남은 사람이 이기고 대기실로 돌아간다
+  {
+    const lt = new LocalTransport();
+    const { room } = await lt.request('create_room', { maxPlayers: 2, clientId: 'a1', nickname: '가' });
+    const code = room.code;
+    await lt.request('join_room', { code, clientId: 'b1', nickname: '나' });
+    await lt.request('push_event', { code, slot: 'host', type: 'start_match', payload: {} });
+    const out = await lt.request('push_event', { code, slot: 'host', type: 'match_leave', payload: {} });
+    assert.equal(out.room.seriesScores.guest, 1, '남은 사람에게 1승이 올라가야 함');
+    assert.equal(out.room.phase, 'lobby', '경기가 끝나고 대기실로 돌아가야 함');
     lt.close();
     passed++;
   }

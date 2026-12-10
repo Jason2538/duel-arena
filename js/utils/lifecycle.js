@@ -42,27 +42,36 @@ export class TrackedLifecycle {
     }
   }
 
+  /** 다음 화면 프레임에 실행. 탭이 가려져 프레임이 멈춰도 1초에 한 번은 실행되어 게임이 서 있지 않는다. */
   raf(fn) {
     if (this.disposed) return null;
     const req = globalThis.requestAnimationFrame || ((cb) => globalThis.setTimeout(() => cb(Date.now()), 16));
-    const id = req((ts) => {
-      this.rafs.delete(id);
+    const item = { id: null, backup: null };
+    const run = (ts) => {
+      if (!this.rafs.has(item)) return;
+      this.cancelRaf(item);
       if (!this.disposed) fn(ts);
-    });
-    this.rafs.add(id);
-    return id;
+    };
+    this.rafs.add(item);
+    item.id = req(run);
+    item.backup = globalThis.setTimeout(() => run(globalThis.performance ? performance.now() : Date.now()), 1000);
+    return item;
   }
 
-  cancelRaf(id) {
-    if (id != null) {
-      const cancel = globalThis.cancelAnimationFrame || globalThis.clearTimeout;
-      cancel(id);
-      this.rafs.delete(id);
-    }
+  cancelRaf(item) {
+    if (!item || !this.rafs.has(item)) return;
+    this.rafs.delete(item);
+    const cancel = globalThis.cancelAnimationFrame || globalThis.clearTimeout;
+    cancel(item.id);
+    globalThis.clearTimeout(item.backup);
   }
 
   on(target, event, handler, options) {
     if (this.disposed || !target || typeof target.addEventListener !== 'function') return;
+    // 다시 그리면서 화면에서 사라진 버튼의 기록은 버린다. (오래 하면 느려지는 것 방지)
+    if (this.listeners.length >= 400) {
+      this.listeners = this.listeners.filter((l) => l.target.isConnected !== false);
+    }
     target.addEventListener(event, handler, options);
     this.listeners.push({ target, event, handler, options });
   }
@@ -72,8 +81,7 @@ export class TrackedLifecycle {
     this.disposed = true;
     for (const id of this.intervals) globalThis.clearInterval(id);
     for (const id of this.timeouts) globalThis.clearTimeout(id);
-    const cancel = globalThis.cancelAnimationFrame || globalThis.clearTimeout;
-    for (const id of this.rafs) cancel(id);
+    for (const item of [...this.rafs]) this.cancelRaf(item);
     for (const item of this.listeners) {
       if (item.target && typeof item.target.removeEventListener === 'function') {
         item.target.removeEventListener(item.event, item.handler, item.options);
