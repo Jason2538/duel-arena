@@ -8,10 +8,11 @@ import { qs, qsa, escapeHtml, showToast } from '../utils/dom.js';
 import { sound } from '../utils/sound.js';
 
 export class AdminController {
-  constructor({ network, onSystemUpdated, onLocked }) {
+  constructor({ network, onSystemUpdated, onLocked, onUnlocked }) {
     this.network = network;
     this.onSystemUpdated = onSystemUpdated;
     this.onLocked = onLocked;
+    this.onUnlocked = onUnlocked;
     this.activeTab = 'dashboard';
     this.gamePage = 1;
     this.gamePageSize = 30;
@@ -77,6 +78,7 @@ export class AdminController {
       sound.play('start');
       if (this.passwordInput) this.passwordInput.value = '';
       this.authModal?.classList.add('hidden');
+      if (this.onUnlocked) this.onUnlocked();
       const cb = this._pendingGrant;
       this._pendingGrant = null;
       if (cb) cb();

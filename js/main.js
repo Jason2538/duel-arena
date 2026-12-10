@@ -72,11 +72,35 @@ async function boot() {
     }
   });
 
+  function updateAdminNavVisibility() {
+    const isAdmin = network.currentUser?.role === 'admin' || Boolean(network.adminToken);
+    const adminBtn = qs('#nav-admin-btn');
+    if (adminBtn) adminBtn.classList.toggle('hidden', !isAdmin);
+    if (!isAdmin && !qs('#view-admin')?.classList.contains('hidden')) {
+      switchView('#view-lobby');
+      qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'lobby'));
+    }
+  }
+
+  function openAdminPortal() {
+    if (network.room || gameShell.aiSession) {
+      showToast('진행 중인 방이나 AI 대전을 먼저 나간 뒤 이동해 주세요.');
+      return;
+    }
+    adminCtrl.requestAccess(() => {
+      updateAdminNavVisibility();
+      qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'admin'));
+      switchView('#view-admin');
+      adminCtrl.refreshAll();
+    });
+  }
+
   const authCtrl = new AuthController({
     network,
     onAuthChanged: () => {
       renderAnnouncement(network.systemConfig);
       lobbyCtrl.renderCatalog();
+      updateAdminNavVisibility();
     }
   });
 
@@ -101,7 +125,11 @@ async function boot() {
       renderAnnouncement(network.systemConfig);
       lobbyCtrl.renderCatalog();
     },
+    onUnlocked: () => {
+      updateAdminNavVisibility();
+    },
     onLocked: () => {
+      updateAdminNavVisibility();
       switchView('#view-lobby');
       qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'lobby'));
     }
@@ -136,6 +164,7 @@ async function boot() {
 
   network.addEventListener('auth', () => {
     authCtrl.syncUserUi();
+    updateAdminNavVisibility();
   });
 
   network.addEventListener('match_recorded', () => {
@@ -179,11 +208,7 @@ async function boot() {
         switchView('#view-ranking');
         rankingCtrl.refresh();
       } else if (target === 'admin') {
-        adminCtrl.requestAccess(() => {
-          qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
-          switchView('#view-admin');
-          adminCtrl.refreshAll();
-        });
+        openAdminPortal();
       } else {
         qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
         switchView('#view-lobby');
@@ -206,11 +231,38 @@ async function boot() {
     if (!sound.muted) sound.play('click');
   });
 
+  // Owner-only invisible admin entry triggers:
+  // 1) Click/tap DUEL ARENA logo 5 times within 2.5s
+  let brandTapCount = 0;
+  let brandTapResetTimer = null;
+  qs('#brand-home')?.addEventListener('click', (e) => {
+    brandTapCount++;
+    clearTimeout(brandTapResetTimer);
+    brandTapResetTimer = setTimeout(() => { brandTapCount = 0; }, 2500);
+    if (brandTapCount >= 5) {
+      e.preventDefault();
+      brandTapCount = 0;
+      sound.play('click');
+      openAdminPortal();
+    }
+  });
+
+  // 2) Keyboard shortcut Ctrl+Shift+A (ignored inside inputs)
+  document.addEventListener('keydown', (e) => {
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'A') {
+      e.preventDefault();
+      openAdminPortal();
+    }
+  });
+
   await authCtrl.restoreSession();
+  updateAdminNavVisibility();
   renderAnnouncement(network.systemConfig);
   lobbyCtrl.renderCatalog();
 
-  // Handle ?room=CODE invite link for both guests and logged-in users
+  // 3) URL trigger (?admin=1 or #admin) or ?room=CODE invite link
   const params = new URLSearchParams(window.location.search);
   const inviteCode = params.get('room');
   if (inviteCode) {
@@ -221,6 +273,8 @@ async function boot() {
     } else {
       showToast('초대 링크의 방을 찾을 수 없습니다.', 'error');
     }
+  } else if (params.get('admin') === '1' || window.location.hash === '#admin') {
+    openAdminPortal();
   }
 }
 
