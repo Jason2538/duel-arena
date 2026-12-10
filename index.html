@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="apple">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>DUEL ARENA — 2·3·4인 온라인 미니게임 3,000종</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('duel_arena_theme');
+        document.documentElement.dataset.theme = (t === 'rezero') ? 'rezero' : 'apple';
+      } catch (e) {
+        document.documentElement.dataset.theme = 'apple';
+      }
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+KR:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/base.css">
+  <link rel="stylesheet" href="./css/layout.css">
+  <link rel="stylesheet" href="./css/game.css">
+</head>
+<body>
+  <!-- 3-Zone Topbar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#top" class="brand-mark" id="brand-home">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>DUEL ARENA</span>
+      </a>
+
+      <nav class="topbar-nav" aria-label="주 메뉴">
+        <button type="button" class="nav-link active" data-nav="lobby">로비</button>
+        <button type="button" class="nav-link" data-nav="catalog">게임 3,000종</button>
+        <button type="button" class="nav-link" data-nav="ranking">랭킹</button>
+        <button type="button" class="nav-link hidden" data-nav="admin">관리자</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="btn-user-menu" title="계정 관리">
+          <span>👤</span>
+          <span class="btn-label" id="user-menu-label">로그인</span>
+        </button>
+        <button type="button" class="icon-btn" id="btn-theme-toggle" title="테마 전환">
+          <span id="theme-icon">🌙</span>
+          <span class="btn-label" id="theme-label">월광 테마</span>
+        </button>
+        <button type="button" class="icon-btn" id="btn-sound-toggle" title="사운드 켜기/끄기">
+          <span id="sound-icon">🔊</span>
+          <span class="btn-label" id="sound-label">사운드</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="announcement-bar hidden" id="global-announcement"></div>
+
+  <main class="main-wrap" id="top">
+    <!-- View 1: Lobby & 3,000-Game Catalog -->
+    <section id="view-lobby" class="view-active">
+      <div class="hero-grid section-reveal">
+        <div class="hero-panel">
+          <div>
+            <h1 class="hero-title">5자리 방 코드로 바로 즐기는<br>2·3·4인 미니게임 3,000종</h1>
+            <p class="hero-sub">회원가입 후 전적과 레이팅이 실시간 랭킹에 기록됩니다. 단판·3판 2선승·5판 3선승·종합 대결을 즉시 플레이하세요.</p>
+          </div>
+
+          <div class="hero-controls">
+            <div class="nick-row">
+              <input type="text" class="input" id="input-nickname" maxlength="16" placeholder="닉네임 입력 (미입력 시 계정 닉네임)">
+              <button type="button" class="btn btn-secondary" id="btn-quick-match">1:1 빠른 매칭</button>
+            </div>
+
+            <div class="create-row">
+              <button type="button" class="create-btn" data-create-players="2">2인 방 만들기</button>
+              <button type="button" class="create-btn" data-create-players="3">3인 방 만들기</button>
+              <button type="button" class="create-btn" data-create-players="4">4인 방 만들기</button>
+            </div>
+
+            <div class="join-row">
+              <input type="text" class="input code-input" id="input-room-code" maxlength="5" placeholder="5자리 방 코드">
+              <button type="button" class="btn btn-primary" id="btn-join-room">방 입장</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="showcase-col">
+          <div class="showcase-card">
+            <img id="showcase-img-2p" class="showcase-img" src="./assets/images/apple-showcase-2p.png" alt="2인 오목과 에어하키 쇼케이스">
+            <div class="showcase-caption">
+              <span>2인 전용 아레나 1,000종</span>
+              <span class="showcase-meta">오목 · 에어하키 · 퐁 · 변형 모드</span>
+            </div>
+          </div>
+          <div class="showcase-card">
+            <img id="showcase-img-4p" class="showcase-img" src="./assets/images/apple-showcase-4p.png" alt="3인 및 4인 파티 아레나 쇼케이스">
+            <div class="showcase-caption">
+              <span>3인 · 4인 파티 아레나 2,000종</span>
+              <span class="showcase-meta">3인 1,000종 · 4인 1,000종</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2-Row Catalog Toolbar -->
+      <section class="catalog-section" id="catalog-section">
+        <div class="toolbar-row-top">
+          <h2 class="section-heading">전체 게임 3,000종</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="btn-toggle-core-only">대표 121종만 보기</button>
+            <div class="search-wrap">
+              <input type="search" class="input" id="catalog-search" placeholder="게임 이름 또는 규칙 검색">
+            </div>
+          </div>
+        </div>
+
+        <div class="toolbar-row-bottom">
+          <div class="segmented" role="tablist" aria-label="인원수 선택">
+            <button type="button" class="seg-btn active" data-players="2">2인 (1,000)</button>
+            <button type="button" class="seg-btn" data-players="3">3인 (1,000)</button>
+            <button type="button" class="seg-btn" data-players="4">4인 (1,000)</button>
+          </div>
+
+          <div class="cat-tabs" role="tablist" aria-label="카테고리 선택">
+            <button type="button" class="cat-btn active" data-cat="all">전체</button>
+            <button type="button" class="cat-btn" data-cat="turn">턴제·두뇌</button>
+            <button type="button" class="cat-btn" data-cat="arcade">실시간·아케이드</button>
+            <button type="button" class="cat-btn" data-cat="speed">반응·스피드</button>
+          </div>
+        </div>
+
+        <div class="games-grid" id="games-grid"></div>
+
+        <div class="catalog-pagination">
+          <span class="hud-sub" id="catalog-page-info">1 / 1 페이지</span>
+          <div class="pagination-controls">
+            <button type="button" class="btn btn-secondary" id="btn-catalog-prev">이전</button>
+            <button type="button" class="btn btn-secondary" id="btn-catalog-next">다음</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Unboxed Divider-Based Guide Section -->
+      <section class="guide-section" id="guide-section">
+        <h2 class="section-heading">이용 안내</h2>
+        <div class="guide-list">
+          <div class="guide-item">
+            <h3 class="guide-item-title">회원가입 · 구글 드라이브 DB 랭킹</h3>
+            <p class="guide-item-body">첫 가입자는 자동으로 관리자 권한을 부여받으며, 모든 회원과 전적 데이터는 Google Drive 폴더(DUEL_ARENA_DB)에 안전하게 보관됩니다.</p>
+          </div>
+          <div class="guide-item">
+            <h3 class="guide-item-title">2인·3인·4인 각 1,000종 · 총 3,000종</h3>
+            <p class="guide-item-body">대표 121종과 블리츠·터보·하드코어·서든데스 등 24가지 테마 변형을 결합해 인원수별 1,000종씩 총 3,000종 게임을 즉시 즐길 수 있습니다.</p>
+          </div>
+          <div class="guide-item">
+            <h3 class="guide-item-title">오목 · 에어하키 · 퐁 맞춤 규칙</h3>
+            <p class="guide-item-body">오목은 흑돌만 뚫린 3-3 금수를 적용하며 백돌은 3-3이 자유 허용됩니다. 에어하키는 드래그 전용 초저마찰, 퐁은 득점 후 서브 대기 텀을 제공합니다.</p>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- View 2: Rankings -->
+    <section id="view-ranking" class="hidden">
+      <div class="panel-surface">
+        <div class="panel-header-row">
+          <div>
+            <h2 class="section-heading">실시간 아레나 랭킹</h2>
+            <p class="hud-sub" id="ranking-my-card">순위를 불러오는 중...</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-refresh-rankings">새로고침</button>
+        </div>
+
+        <div class="toolbar-row-bottom">
+          <div class="segmented">
+            <button type="button" class="seg-btn active" data-rank-filter="all">전체</button>
+            <button type="button" class="seg-btn" data-rank-filter="2">2인</button>
+            <button type="button" class="seg-btn" data-rank-filter="3">3인</button>
+            <button type="button" class="seg-btn" data-rank-filter="4">4인</button>
+          </div>
+          <div class="cat-tabs">
+            <button type="button" class="cat-btn active" data-rank-sort="rating">레이팅순</button>
+            <button type="button" class="cat-btn" data-rank-sort="wins">다승순</button>
+            <button type="button" class="cat-btn" data-rank-sort="streak">최고 연승순</button>
+          </div>
+        </div>
+
+        <div class="podium-grid" id="ranking-podium"></div>
+
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>순위</th>
+                <th>플레이어</th>
+                <th>레이팅</th>
+                <th>전적</th>
+                <th>승률</th>
+                <th>최고 연승</th>
+              </tr>
+            </thead>
+            <tbody id="ranking-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-surface">
+        <h3 style="margin-bottom:12px;">최근 경기 기록</h3>
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>시간</th>
+                <th>종목</th>
+                <th>우승자</th>
+                <th>결과</th>
+              </tr>
+            </thead>
+            <tbody id="ranking-matches-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 3: Admin Dashboard -->
+    <section id="view-admin" class="hidden">
+      <div class="panel-surface">
+        <div class="panel-header-row">
+          <div>
+            <h2 class="section-heading">관리자 통합 대시보드</h2>
+            <p class="hud-sub" id="admin-db-info">데이터베이스 정보를 확인 중...</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-admin-refresh">새로고침</button>
+        </div>
+
+        <div class="cat-tabs" style="margin-bottom:18px;">
+          <button type="button" class="cat-btn active" data-admin-tab="dashboard">대시보드</button>
+          <button type="button" class="cat-btn" data-admin-tab="users">회원 관리</button>
+          <button type="button" class="cat-btn" data-admin-tab="rooms">방 관리</button>
+          <button type="button" class="cat-btn" data-admin-tab="games">게임 관리 (3,000종)</button>
+          <button type="button" class="cat-btn" data-admin-tab="system">시스템·공지</button>
+        </div>
+
+        <!-- Admin Tab 1: Dashboard -->
+        <div data-admin-panel="dashboard">
+          <div class="stats-grid" id="admin-stats-grid"></div>
+          <p class="hud-sub">상단 탭을 통해 회원 권한·제재, 활성 방 강제 종료, 3,000종 게임 노출 제어, 공지사항 및 시즌 초기화를 관리할 수 있습니다.</p>
+        </div>
+
+        <!-- Admin Tab 2: Users -->
+        <div data-admin-panel="users" class="hidden">
+          <div style="margin-bottom:12px; max-width:320px;">
+            <input type="search" class="input" id="admin-user-search" placeholder="아이디 또는 닉네임 검색">
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>계정</th>
+                  <th>권한</th>
+                  <th>레이팅/전적</th>
+                  <th>상태</th>
+                  <th>관리</th>
+                </tr>
+              </thead>
+              <tbody id="admin-users-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Admin Tab 3: Rooms -->
+        <div data-admin-panel="rooms" class="hidden">
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>방 코드</th>
+                  <th>인원</th>
+                  <th>상태</th>
+                  <th>게임</th>
+                  <th>제어</th>
+                </tr>
+              </thead>
+              <tbody id="admin-rooms-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Admin Tab 4: Games (3,000) -->
+        <div data-admin-panel="games" class="hidden">
+          <div class="panel-header-row">
+            <input type="search" class="input" id="admin-game-search" placeholder="게임 이름 또는 ID 검색" style="max-width:320px;">
+            <div class="pagination-controls">
+              <span class="hud-sub" id="admin-game-page-label">1 / 1</span>
+              <button type="button" class="btn btn-secondary" id="btn-admin-game-prev">이전</button>
+              <button type="button" class="btn btn-secondary" id="btn-admin-game-next">다음</button>
+            </div>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>게임명</th>
+                  <th>인원</th>
+                  <th>상태</th>
+                  <th>관리</th>
+                </tr>
+              </thead>
+              <tbody id="admin-games-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Admin Tab 5: System & Announcements -->
+        <div data-admin-panel="system" class="hidden">
+          <div class="setting-group">
+            <label class="setting-label" for="admin-announcement-input">전역 공지사항 배너 (비워두면 숨김)</label>
+            <input type="text" class="input" id="admin-announcement-input" maxlength="200" placeholder="예: 주말 랭킹전 이벤트 진행 중입니다!">
+          </div>
+          <div class="switch-row">
+            <div>
+              <strong>신규 회원가입 허용</strong>
+              <div class="hud-sub">비활성화하면 기존 회원만 로그인할 수 있습니다.</div>
+            </div>
+            <input type="checkbox" id="admin-allow-signup" checked>
+          </div>
+          <div class="switch-row">
+            <div>
+              <strong>점검 모드 (Maintenance Mode)</strong>
+              <div class="hud-sub">활성화 시 일반 회원의 방 생성·입장이 제한됩니다.</div>
+            </div>
+            <input type="checkbox" id="admin-maintenance-mode">
+          </div>
+          <div style="display:flex; gap:10px; margin-top:18px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="btn-admin-save-system">시스템 설정 저장</button>
+            <button type="button" class="btn btn-secondary" id="btn-admin-reset-rankings">시즌 랭킹 전체 초기화</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 4: Waiting Room -->
+    <section id="view-room" class="hidden">
+      <div class="room-shell">
+        <div class="room-card">
+          <div class="room-header">
+            <div class="room-code-box">
+              <span class="room-code" id="room-code-display">-----</span>
+              <span class="hud-sub" id="room-capacity-label">2인 방</span>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary" id="btn-copy-link">초대 링크 복사</button>
+              <button type="button" class="btn btn-ghost" id="btn-leave-room">나가기</button>
+            </div>
+          </div>
+
+          <div class="room-slots" id="room-slots"></div>
+
+          <div class="emote-bar">
+            <span class="hud-sub">감정표현</span>
+            <div class="emote-list" id="emote-list">
+              <button type="button" class="emote-btn" data-emote="🔥">🔥</button>
+              <button type="button" class="emote-btn" data-emote="😂">😂</button>
+              <button type="button" class="emote-btn" data-emote="👏">👏</button>
+              <button type="button" class="emote-btn" data-emote="😱">😱</button>
+              <button type="button" class="emote-btn" data-emote="😎">😎</button>
+              <button type="button" class="emote-btn" data-emote="🤝">🤝</button>
+            </div>
+          </div>
+
+          <div class="chat-log" id="room-chat-log"></div>
+          <form class="chat-form" id="room-chat-form">
+            <input type="text" class="input" id="room-chat-input" maxlength="120" placeholder="대기실 채팅 입력">
+            <button type="submit" class="btn btn-secondary">전송</button>
+          </form>
+        </div>
+
+        <div class="room-card">
+          <div class="setting-group">
+            <span class="setting-label">선택된 게임</span>
+            <div class="result-row">
+              <div>
+                <strong id="room-game-name">오목</strong>
+                <div class="hud-sub" id="room-game-meta">턴제·두뇌 · 3~5분</div>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btn-open-picker">게임 변경</button>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <span class="setting-label">대결 방식</span>
+            <div class="format-grid" id="format-grid">
+              <button type="button" class="format-btn active" data-format="single">단판 승부</button>
+              <button type="button" class="format-btn" data-format="bo3">3판 2선승</button>
+              <button type="button" class="format-btn" data-format="bo5">5판 3선승</button>
+              <button type="button" class="format-btn" data-format="medley">종합 대결 (3~7종)</button>
+            </div>
+          </div>
+
+          <div class="setting-group hidden" id="medley-settings-group">
+            <span class="setting-label">종합 대결 종목 (<span id="medley-count-label">0</span>/7개)</span>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+              <button type="button" class="btn btn-secondary" data-medley-rand="3">랜덤 3종</button>
+              <button type="button" class="btn btn-secondary" data-medley-rand="5">랜덤 5종</button>
+              <button type="button" class="btn btn-secondary" data-medley-rand="7">랜덤 7종</button>
+              <button type="button" class="btn btn-secondary" id="btn-medley-pick">직접 선택</button>
+            </div>
+            <div class="hud-sub" id="medley-list-preview">종목을 선택하세요.</div>
+          </div>
+
+          <div class="setting-group hidden" id="omok-settings-group">
+            <span class="setting-label">오목 시간 초과 처리</span>
+            <div class="format-grid" id="omok-timeout-grid">
+              <button type="button" class="format-btn active" data-omok-timeout="random">시간 초과 시 자동 착수</button>
+              <button type="button" class="format-btn" data-omok-timeout="forfeit">시간 초과 시 패배</button>
+            </div>
+          </div>
+
+          <div class="room-cta-row">
+            <button type="button" class="btn btn-secondary" id="btn-toggle-ready" style="flex:1;">준비하기</button>
+            <button type="button" class="btn btn-primary" id="btn-start-match" style="flex:1;">게임 시작</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 5: Active Game Stage -->
+    <section id="view-game" class="hidden">
+      <div class="game-shell">
+        <div class="game-hud">
+          <div class="hud-title-group">
+            <strong class="hud-game-name" id="hud-game-name">게임</strong>
+            <span class="hud-sub" id="hud-series-info">단판</span>
+          </div>
+          <div class="hud-scores" id="hud-scores"></div>
+          <button type="button" class="btn btn-ghost" id="btn-exit-game">대기실로</button>
+        </div>
+
+        <div class="game-stage-wrap">
+          <div class="stage-banner" id="game-stage-banner">준비 중...</div>
+          <div class="game-stage" id="game-stage"></div>
+
+          <div class="countdown-overlay hidden" id="countdown-overlay">
+            <div class="countdown-num" id="countdown-num">3</div>
+            <div id="countdown-sub">잠시 후 경기가 시작됩니다</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Auth Login / Register Overlay -->
+  <div class="auth-overlay hidden" id="auth-overlay" role="dialog" aria-modal="true">
+    <div class="auth-card">
+      <div class="brand-mark" style="margin-bottom:4px;">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>DUEL ARENA</span>
+      </div>
+      <p class="hud-sub">로그인하거나 새 계정을 만들어 랭킹과 3,000종 게임을 즐기세요.</p>
+
+      <div class="auth-tabs">
+        <button type="button" class="seg-btn active" data-auth-tab="login">로그인</button>
+        <button type="button" class="seg-btn" data-auth-tab="register">회원가입</button>
+      </div>
+
+      <form class="auth-form" id="auth-form">
+        <input type="text" class="input" id="auth-username" maxlength="16" placeholder="아이디 (영문 소문자·숫자·_ 3~16자)" required>
+        <input type="password" class="input" id="auth-password" minlength="4" placeholder="비밀번호 (4자 이상)" required>
+        <div id="auth-nickname-wrap" class="hidden">
+          <input type="text" class="input" id="auth-nickname" maxlength="16" placeholder="표시 닉네임 (예: 아레나킹)">
+        </div>
+        <button type="submit" class="btn btn-primary" id="auth-submit-btn">로그인</button>
+      </form>
+
+      <p class="auth-hint">처음 가입하는 첫 번째 회원은 자동으로 최고 관리자 권한을 부여받으며, Google Drive(DUEL_ARENA_DB) 또는 로컬 저장소에 기록됩니다.</p>
+    </div>
+  </div>
+
+  <!-- Game Picker Modal -->
+  <div class="modal-backdrop hidden" id="picker-modal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="picker-title">게임 선택</h3>
+        <button type="button" class="btn btn-ghost" id="btn-close-picker">닫기</button>
+      </div>
+      <input type="search" class="input" id="picker-search" placeholder="게임 이름 검색 (총 1,000종 중 검색)">
+      <div class="picker-list" id="picker-list"></div>
+      <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn btn-primary hidden" id="btn-confirm-medley">종합 대결 적용</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Result Modal -->
+  <div class="modal-backdrop hidden" id="result-modal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="result-title">경기 결과</h3>
+      </div>
+      <p class="hud-sub" id="result-reason"></p>
+      <div class="result-scores" id="result-scores"></div>
+      <p class="hud-sub" id="result-rematch-status" style="margin-bottom:14px;"></p>
+      <div class="result-actions">
+        <button type="button" class="btn btn-primary" id="btn-rematch">재대결 (누적 점수 유지)</button>
+        <button type="button" class="btn btn-secondary" id="btn-back-to-room">대기실로 복귀</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick Match Modal -->
+  <div class="modal-backdrop hidden" id="qm-modal" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:420px; text-align:center;">
+      <h3>1:1 빠른 매칭 탐색 중</h3>
+      <p class="hud-sub" style="margin:12px 0 20px;">상대 플레이어를 찾고 있습니다. 잠시만 기다려 주세요.</p>
+      <button type="button" class="btn btn-secondary" id="btn-cancel-qm">취소</button>
+    </div>
+  </div>
+
+  <!-- Quiet Fixed Bottom-Right Ping Indicator -->
+  <div class="ping-indicator" id="ping-indicator">
+    <span class="ping-dot" id="ping-dot"></span>
+    <span id="ping-text">로컬 멀티탭 · 2ms</span>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

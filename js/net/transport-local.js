@@ -1,0 +1,863 @@
+/**
+ * 동일 브라우저 멀티탭 즉시 테스트 트랜스포트 (BroadcastChannel + localStorage)
+ * GAS_WEBAPP_URL이 비어 있을 때 자동으로 동작하며 gas/Code.gs와 100% 동일한 API 스키마(방·인증·랭킹·관리자)를 제공합니다.
+ */
+
+const PREFIX = 'DUEL_LOCAL_ROOM_';
+const ACTIVE_ROOMS_KEY = 'DUEL_LOCAL_ACTIVE_ROOMS';
+const QM_KEY = 'DUEL_LOCAL_QM_QUEUE';
+const QM_MATCH_PREFIX = 'DUEL_LOCAL_QM_MATCH_';
+const SESS_PREFIX = 'DUEL_LOCAL_SESS_';
+const DB_USERS_KEY = 'DUEL_LOCAL_DB_USERS';
+const DB_MATCHES_KEY = 'DUEL_LOCAL_DB_MATCHES';
+const DB_SYSTEM_KEY = 'DUEL_LOCAL_DB_SYSTEM';
+const GHOST_TIMEOUT_MS = 25000;
+const QM_STALE_MS = 30000;
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const SLOTS_BY_MAX = {
+  2: ['host', 'guest'],
+  3: ['host', 'guest', 'guest2'],
+  4: ['host', 'guest', 'guest2', 'guest3']
+};
+
+function normalizeCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
+}
+
+function sanitizeNickname(name, fallback) {
+  const s = String(name || '').trim().slice(0, 16);
+  return s || fallback;
+}
+
+function defaultGameForPlayers(maxPlayers) {
+  if (maxPlayers === 2) return 'omok';
+  if (maxPlayers === 3) return 'sumo-3p';
+  return 'sumo-4p';
+}
+
+function hashPasswordLocal(salt, password) {
+  const input = `${salt}:${password}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+export class LocalTransport {
+  constructor() {
+    this.lastPingMs = 2;
+    this.channel = typeof BroadcastChannel !== 'undefined'
+      ? new BroadcastChannel('duel-arena-local-v1')
+      : null;
+  }
+
+  close() {
+    if (this.channel) {
+      try { this.channel.close(); } catch (_) {}
+      this.channel = null;
+    }
+  }
+
+  _load(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _save(key, val) {
+    try {
+      localStorage.setItem(key, JSON.stringify(val));
+    } catch (_) {}
+  }
+
+  _remove(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch (_) {}
+  }
+
+  _notify(code) {
+    if (this.channel) {
+      try { this.channel.postMessage({ type: 'room_changed', code }); } catch (_) {}
+    }
+  }
+
+  _loadUsers() {
+    const tbl = this._load(DB_USERS_KEY) || { users: [] };
+    if (!Array.isArray(tbl.users)) tbl.users = [];
+    return tbl;
+  }
+
+  _saveUsers(tbl) {
+    this._save(DB_USERS_KEY, tbl);
+  }
+
+  _loadMatches() {
+    const tbl = this._load(DB_MATCHES_KEY) || { matches: [] };
+    if (!Array.isArray(tbl.matches)) tbl.matches = [];
+    return tbl;
+  }
+
+  _saveMatches(tbl) {
+    this._save(DB_MATCHES_KEY, tbl);
+  }
+
+  _loadSystem() {
+    const sys = this._load(DB_SYSTEM_KEY) || {};
+    return {
+      announcement: typeof sys.announcement === 'string' ? sys.announcement : '',
+      allowSignup: typeof sys.allowSignup === 'boolean' ? sys.allowSignup : true,
+      maintenanceMode: typeof sys.maintenanceMode === 'boolean' ? sys.maintenanceMode : false,
+      disabledGames: Array.isArray(sys.disabledGames) ? sys.disabledGames : [],
+      featuredGames: Array.isArray(sys.featuredGames) ? sys.featuredGames : []
+    };
+  }
+
+  _saveSystem(sys) {
+    this._save(DB_SYSTEM_KEY, sys);
+  }
+
+  _sanitizeUser(u) {
+    if (!u) return null;
+    return {
+      id: u.id,
+      username: u.username,
+      nickname: u.nickname,
+      role: u.role,
+      banned: Boolean(u.banned),
+      rating: u.rating || 1000,
+      wins: u.wins || 0,
+      losses: u.losses || 0,
+      draws: u.draws || 0,
+      gamesPlayed: u.gamesPlayed || 0,
+      streak: u.streak || 0,
+      bestStreak: u.bestStreak || 0,
+      byPlayers: u.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } },
+      createdAt: u.createdAt,
+      lastLoginAt: u.lastLoginAt
+    };
+  }
+
+  _resolveUser(token) {
+    if (!token) return null;
+    const sess = this._load(SESS_PREFIX + String(token));
+    if (!sess || !sess.userId) return null;
+    const tbl = this._loadUsers();
+    return tbl.users.find((u) => u.id === sess.userId) || null;
+  }
+
+  _requireAdmin(body) {
+    const u = this._resolveUser(body.token);
+    if (!u) return { ok: false, error: 'UNAUTHORIZED', message: '로그인이 필요합니다.' };
+    if (u.banned) return { ok: false, error: 'BANNED', message: '정지된 계정입니다.' };
+    if (u.role !== 'admin') return { ok: false, error: 'FORBIDDEN', message: '관리자 권한이 필요합니다.' };
+    return { ok: true, user: u };
+  }
+
+  _trackActiveRoom(code, add) {
+    const list = this._load(ACTIVE_ROOMS_KEY) || [];
+    const idx = list.indexOf(code);
+    if (add && idx === -1) {
+      list.push(code);
+      this._save(ACTIVE_ROOMS_KEY, list);
+    } else if (!add && idx !== -1) {
+      list.splice(idx, 1);
+      this._save(ACTIVE_ROOMS_KEY, list);
+    }
+  }
+
+  _getRoom(code) {
+    const clean = normalizeCode(code);
+    return clean ? this._load(PREFIX + clean) : null;
+  }
+
+  _saveRoom(room) {
+    room.updatedAt = Date.now();
+    room.version = (room.version || 0) + 1;
+    this._save(PREFIX + room.code, room);
+    this._notify(room.code);
+  }
+
+  _sanitizeRoom(room) {
+    return {
+      code: room.code,
+      maxPlayers: room.maxPlayers,
+      phase: room.phase,
+      version: room.version,
+      seq: room.seq,
+      createdAt: room.createdAt,
+      updatedAt: room.updatedAt,
+      settings: room.settings,
+      players: room.players,
+      seriesScores: room.seriesScores || {},
+      streak: room.streak || { slot: null, count: 0 },
+      rematchVotes: room.rematchVotes || {}
+    };
+  }
+
+  _generateCode() {
+    for (let a = 0; a < 25; a++) {
+      let code = '';
+      for (let i = 0; i < 5; i++) {
+        code += CODE_ALPHABET.charAt(Math.floor(Math.random() * CODE_ALPHABET.length));
+      }
+      if (!this._getRoom(code)) return code;
+    }
+    return 'L' + String(Date.now()).slice(-4);
+  }
+
+  _appendEvent(room, fromSlot, type, payload) {
+    room.seq = (room.seq || 0) + 1;
+    const evt = {
+      seq: room.seq,
+      ts: Date.now(),
+      fromSlot: fromSlot || 'system',
+      type,
+      payload: payload || {}
+    };
+    room.events.push(evt);
+    if (room.events.length > 250) {
+      room.events = room.events.slice(room.events.length - 250);
+    }
+    return evt;
+  }
+
+  _promoteHostIfNeeded(room) {
+    if (room.players.host) return;
+    const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
+    for (const slot of slots) {
+      if (slot !== 'host' && room.players[slot]) {
+        const promoted = room.players[slot];
+        delete room.players[slot];
+        promoted.slot = 'host';
+        promoted.ready = true;
+        room.players.host = promoted;
+        if (room.seriesScores && room.seriesScores[slot] != null) {
+          room.seriesScores.host = room.seriesScores[slot];
+          delete room.seriesScores[slot];
+        }
+        if (room.streak && room.streak.slot === slot) {
+          room.streak.slot = 'host';
+        }
+        this._appendEvent(room, 'host', 'host_promoted', { newHostClientId: promoted.clientId, previousSlot: slot });
+        return;
+      }
+    }
+  }
+
+  _pruneGhosts(room, now) {
+    if (room.phase === 'playing' || room.phase === 'countdown') return false;
+    let changed = false;
+    const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
+    for (const s of slots) {
+      const p = room.players[s];
+      if (p && now - p.lastSeen > GHOST_TIMEOUT_MS) {
+        delete room.players[s];
+        if (room.rematchVotes) delete room.rematchVotes[s];
+        changed = true;
+      }
+    }
+    if (!room.players.host) {
+      this._promoteHostIfNeeded(room);
+      changed = true;
+    }
+    return changed;
+  }
+
+  _recordMatchStats(room, winnerSlot, reason) {
+    const players = room.players || {};
+    const slots = Object.keys(players);
+    if (!slots.some((s) => players[s]?.userId)) return;
+
+    const tbl = this._loadUsers();
+    const userMap = new Map(tbl.users.map((u) => [u.id, u]));
+    const pKey = String(room.maxPlayers || 2);
+    const participants = [];
+
+    for (const s of slots) {
+      const p = players[s];
+      if (!p) continue;
+      const isWin = Boolean(winnerSlot && s === winnerSlot);
+      const isDraw = !winnerSlot;
+      participants.push({ slot: s, userId: p.userId || null, nickname: p.nickname, win: isWin });
+      const u = p.userId ? userMap.get(p.userId) : null;
+      if (u) {
+        u.gamesPlayed = (u.gamesPlayed || 0) + 1;
+        u.byPlayers = u.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
+        u.byPlayers[pKey] = u.byPlayers[pKey] || { wins: 0, games: 0 };
+        u.byPlayers[pKey].games += 1;
+        if (isDraw) {
+          u.draws = (u.draws || 0) + 1;
+        } else if (isWin) {
+          u.wins = (u.wins || 0) + 1;
+          u.byPlayers[pKey].wins += 1;
+          u.rating = (u.rating || 1000) + 25;
+          u.streak = (u.streak || 0) + 1;
+          if (u.streak > (u.bestStreak || 0)) u.bestStreak = u.streak;
+        } else {
+          u.losses = (u.losses || 0) + 1;
+          u.rating = Math.max(100, (u.rating || 1000) - 15);
+          u.streak = 0;
+        }
+      }
+    }
+    this._saveUsers(tbl);
+
+    const mTbl = this._loadMatches();
+    mTbl.matches.unshift({
+      id: 'm_' + Date.now().toString(36),
+      ts: Date.now(),
+      code: room.code,
+      maxPlayers: room.maxPlayers,
+      gameId: room.settings?.gameId || 'omok',
+      winnerSlot: winnerSlot || null,
+      winnerName: (winnerSlot && players[winnerSlot]) ? players[winnerSlot].nickname : null,
+      reason: reason || '',
+      participants
+    });
+    if (mTbl.matches.length > 500) mTbl.matches = mTbl.matches.slice(0, 500);
+    this._saveMatches(mTbl);
+  }
+
+  _createRoomRecord(maxPlayers, clientId, nickname, now, userId = null) {
+    const code = this._generateCode();
+    const room = {
+      code,
+      maxPlayers,
+      phase: 'lobby',
+      version: 1,
+      seq: 0,
+      signalSeq: 0,
+      createdAt: now,
+      updatedAt: now,
+      settings: {
+        gameId: defaultGameForPlayers(maxPlayers),
+        matchFormat: 'single',
+        medleyGames: [],
+        medleyIndex: 0,
+        omokTimeoutMode: 'random'
+      },
+      players: {
+        host: {
+          slot: 'host',
+          clientId,
+          userId,
+          nickname: sanitizeNickname(nickname, '호스트'),
+          ready: true,
+          joinedAt: now,
+          lastSeen: now
+        }
+      },
+      seriesScores: { host: 0 },
+      streak: { slot: null, count: 0 },
+      rematchVotes: {},
+      events: [],
+      rtcSignals: []
+    };
+    this._saveRoom(room);
+    this._trackActiveRoom(code, true);
+    return room;
+  }
+
+  async request(action, body = {}) {
+    const now = Date.now();
+    this.lastPingMs = 2;
+
+    switch (action) {
+      // ----- Auth -----
+      case 'auth_register': {
+        const sys = this._loadSystem();
+        if (!sys.allowSignup) return { ok: false, error: 'SIGNUP_DISABLED', message: '현재 회원가입이 중단되었습니다.' };
+        const rawUser = String(body.username || '').trim();
+        const username = rawUser.toLowerCase();
+        const password = String(body.password || '');
+        const nickname = sanitizeNickname(body.nickname || rawUser, '플레이어');
+        if (!/^[a-z0-9_]{3,16}$/.test(username)) {
+          return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
+        }
+        if (password.length < 4) {
+          return { ok: false, error: 'INVALID_PASSWORD', message: '비밀번호는 4자 이상이어야 합니다.' };
+        }
+        const tbl = this._loadUsers();
+        if (tbl.users.some((u) => u.username === username)) {
+          return { ok: false, error: 'USERNAME_TAKEN', message: '이미 사용 중인 아이디입니다.' };
+        }
+        const salt = Math.random().toString(36).slice(2) + now.toString(36);
+        const user = {
+          id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+          username,
+          nickname,
+          salt,
+          passwordHash: hashPasswordLocal(salt, password),
+          role: tbl.users.length === 0 ? 'admin' : 'user',
+          banned: false,
+          rating: 1000,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          gamesPlayed: 0,
+          streak: 0,
+          bestStreak: 0,
+          byPlayers: { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } },
+          createdAt: now,
+          lastLoginAt: now
+        };
+        tbl.users.push(user);
+        this._saveUsers(tbl);
+        const token = 'tk_' + now.toString(36) + '_' + Math.random().toString(36).slice(2);
+        this._save(SESS_PREFIX + token, { userId: user.id, createdAt: now });
+        return { ok: true, token, user: this._sanitizeUser(user), system: sys, serverTime: now };
+      }
+
+      case 'auth_login': {
+        const username = String(body.username || '').trim().toLowerCase();
+        const password = String(body.password || '');
+        const tbl = this._loadUsers();
+        const user = tbl.users.find((u) => u.username === username);
+        if (!user || hashPasswordLocal(user.salt, password) !== user.passwordHash) {
+          return { ok: false, error: 'INVALID_CREDENTIALS', message: '아이디 또는 비밀번호가 올바르지 않습니다.' };
+        }
+        if (user.banned) {
+          return { ok: false, error: 'USER_BANNED', message: '관리자에 의해 이용이 정지된 계정입니다.' };
+        }
+        user.lastLoginAt = now;
+        this._saveUsers(tbl);
+        const token = 'tk_' + now.toString(36) + '_' + Math.random().toString(36).slice(2);
+        this._save(SESS_PREFIX + token, { userId: user.id, createdAt: now });
+        return { ok: true, token, user: this._sanitizeUser(user), system: this._loadSystem(), serverTime: now };
+      }
+
+      case 'auth_me': {
+        const sys = this._loadSystem();
+        const user = this._resolveUser(body.token);
+        if (!user) return { ok: false, error: 'UNAUTHORIZED', message: '세션이 만료되었습니다.', system: sys };
+        if (user.banned) return { ok: false, error: 'USER_BANNED', message: '이용이 정지된 계정입니다.', system: sys };
+        return { ok: true, user: this._sanitizeUser(user), system: sys, serverTime: now };
+      }
+
+      case 'auth_logout': {
+        if (body.token) this._remove(SESS_PREFIX + String(body.token));
+        return { ok: true, serverTime: now };
+      }
+
+      // ----- Rankings -----
+      case 'get_rankings': {
+        const filter = String(body.filter || 'all');
+        const sortBy = String(body.sortBy || 'rating');
+        const limit = Math.min(100, Math.max(5, Number(body.limit || 50)));
+        const me = this._resolveUser(body.token);
+        const tbl = this._loadUsers();
+        const list = tbl.users.filter((u) => !u.banned).map((u) => this._sanitizeUser(u));
+        list.sort((a, b) => {
+          if (filter === '2' || filter === '3' || filter === '4') {
+            const aw = a.byPlayers?.[filter]?.wins || 0;
+            const bw = b.byPlayers?.[filter]?.wins || 0;
+            if (bw !== aw) return bw - aw;
+          }
+          if (sortBy === 'wins' && b.wins !== a.wins) return b.wins - a.wins;
+          if (sortBy === 'streak' && b.bestStreak !== a.bestStreak) return b.bestStreak - a.bestStreak;
+          if (b.rating !== a.rating) return b.rating - a.rating;
+          return b.wins - a.wins;
+        });
+        let myRank = null;
+        let myEntry = null;
+        list.forEach((u, idx) => {
+          u.rank = idx + 1;
+          if (me && u.id === me.id) { myRank = idx + 1; myEntry = u; }
+        });
+        const mTbl = this._loadMatches();
+        const recentMatches = mTbl.matches
+          .filter((m) => filter === 'all' || String(m.maxPlayers) === filter)
+          .slice(0, 20);
+        return { ok: true, rankings: list.slice(0, limit), totalRanked: list.length, myRank, myEntry, recentMatches, serverTime: now };
+      }
+
+      // ----- Admin -----
+      case 'admin_overview': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const tbl = this._loadUsers();
+        const mTbl = this._loadMatches();
+        const sys = this._loadSystem();
+        const codes = this._load(ACTIVE_ROOMS_KEY) || [];
+        const activeRooms = [];
+        const kept = [];
+        for (const c of codes) {
+          const rm = this._getRoom(c);
+          if (rm) {
+            kept.push(c);
+            activeRooms.push({
+              code: rm.code,
+              maxPlayers: rm.maxPlayers,
+              playerCount: Object.keys(rm.players || {}).length,
+              phase: rm.phase,
+              gameId: rm.settings?.gameId || '',
+              createdAt: rm.createdAt
+            });
+          }
+        }
+        if (kept.length !== codes.length) this._save(ACTIVE_ROOMS_KEY, kept);
+        return {
+          ok: true,
+          stats: {
+            totalUsers: tbl.users.length,
+            bannedUsers: tbl.users.filter((u) => u.banned).length,
+            activeRoomsCount: activeRooms.length,
+            totalMatches: mTbl.matches.length
+          },
+          dbFolderName: '로컬 브라우저 저장소 (GAS 연동 시 Google Drive DUEL_ARENA_DB)',
+          system: sys,
+          activeRooms,
+          serverTime: now
+        };
+      }
+
+      case 'admin_list_users': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const q = String(body.query || '').trim().toLowerCase();
+        const tbl = this._loadUsers();
+        const users = tbl.users
+          .filter((u) => !q || u.username.includes(q) || u.nickname.toLowerCase().includes(q))
+          .map((u) => this._sanitizeUser(u));
+        return { ok: true, users, serverTime: now };
+      }
+
+      case 'admin_update_user': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const tbl = this._loadUsers();
+        const target = tbl.users.find((u) => u.id === String(body.userId || ''));
+        if (!target) return { ok: false, error: 'USER_NOT_FOUND', message: '회원을 찾을 수 없습니다.' };
+        const patch = body.patch || {};
+        if (patch.role === 'admin' || patch.role === 'user') target.role = patch.role;
+        if (typeof patch.banned === 'boolean') target.banned = patch.banned;
+        if (typeof patch.rating === 'number') target.rating = Math.max(0, Math.round(patch.rating));
+        if (typeof patch.wins === 'number') target.wins = Math.max(0, Math.round(patch.wins));
+        if (typeof patch.losses === 'number') target.losses = Math.max(0, Math.round(patch.losses));
+        if (patch.nickname) target.nickname = sanitizeNickname(patch.nickname, target.nickname);
+        if (patch.resetStats) {
+          target.rating = 1000;
+          target.wins = 0; target.losses = 0; target.draws = 0;
+          target.gamesPlayed = 0; target.streak = 0; target.bestStreak = 0;
+          target.byPlayers = { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
+        }
+        this._saveUsers(tbl);
+        return { ok: true, user: this._sanitizeUser(target), serverTime: now };
+      }
+
+      case 'admin_delete_user': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const uid = String(body.userId || '');
+        if (uid === auth.user.id) return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 관리자 계정은 삭제할 수 없습니다.' };
+        const tbl = this._loadUsers();
+        const next = tbl.users.filter((u) => u.id !== uid);
+        if (next.length === tbl.users.length) return { ok: false, error: 'USER_NOT_FOUND', message: '회원을 찾을 수 없습니다.' };
+        tbl.users = next;
+        this._saveUsers(tbl);
+        return { ok: true, serverTime: now };
+      }
+
+      case 'admin_close_room': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const code = normalizeCode(body.code);
+        this._remove(PREFIX + code);
+        this._trackActiveRoom(code, false);
+        this._notify(code);
+        return { ok: true, code, serverTime: now };
+      }
+
+      case 'admin_update_system': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const sys = this._loadSystem();
+        const patch = body.patch || {};
+        if (typeof patch.announcement === 'string') sys.announcement = patch.announcement.slice(0, 200);
+        if (typeof patch.allowSignup === 'boolean') sys.allowSignup = patch.allowSignup;
+        if (typeof patch.maintenanceMode === 'boolean') sys.maintenanceMode = patch.maintenanceMode;
+        if (Array.isArray(patch.disabledGames)) sys.disabledGames = patch.disabledGames;
+        if (Array.isArray(patch.featuredGames)) sys.featuredGames = patch.featuredGames;
+        if (patch.toggleDisabledGame) {
+          const gid = String(patch.toggleDisabledGame);
+          const di = sys.disabledGames.indexOf(gid);
+          if (di >= 0) sys.disabledGames.splice(di, 1); else sys.disabledGames.push(gid);
+        }
+        if (patch.toggleFeaturedGame) {
+          const fid = String(patch.toggleFeaturedGame);
+          const fi = sys.featuredGames.indexOf(fid);
+          if (fi >= 0) sys.featuredGames.splice(fi, 1); else sys.featuredGames.push(fid);
+        }
+        this._saveSystem(sys);
+        return { ok: true, system: sys, serverTime: now };
+      }
+
+      case 'admin_reset_rankings': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const tbl = this._loadUsers();
+        for (const u of tbl.users) {
+          u.rating = 1000;
+          u.wins = 0; u.losses = 0; u.draws = 0;
+          u.gamesPlayed = 0; u.streak = 0; u.bestStreak = 0;
+          u.byPlayers = { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
+        }
+        this._saveUsers(tbl);
+        this._saveMatches({ matches: [] });
+        return { ok: true, serverTime: now };
+      }
+
+      // ----- Rooms -----
+      case 'create_room': {
+        const maxPlayers = Number(body.maxPlayers);
+        if (maxPlayers !== 2 && maxPlayers !== 3 && maxPlayers !== 4) {
+          return { ok: false, error: 'INVALID_MAX_PLAYERS', message: '인원수는 2, 3, 4명 중 하나여야 합니다.' };
+        }
+        const clientId = String(body.clientId || ('c_' + Math.random().toString(36).slice(2)));
+        const room = this._createRoomRecord(maxPlayers, clientId, body.nickname, now, body.userId || null);
+        return { ok: true, slot: 'host', clientId, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'join_room': {
+        const code = normalizeCode(body.code);
+        const room = this._getRoom(code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '존재하지 않거나 만료된 방 코드입니다.' };
+        const pruned = this._pruneGhosts(room, now);
+        if (Object.keys(room.players).length === 0) {
+          this._remove(PREFIX + code);
+          this._trackActiveRoom(code, false);
+          return { ok: false, error: 'ROOM_NOT_FOUND', message: '방이 종료되었습니다.' };
+        }
+        const clientId = String(body.clientId || ('c_' + Math.random().toString(36).slice(2)));
+        const slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
+        for (const s of slots) {
+          if (room.players[s] && room.players[s].clientId === clientId) {
+            room.players[s].lastSeen = now;
+            if (body.userId) room.players[s].userId = body.userId;
+            if (body.nickname) room.players[s].nickname = sanitizeNickname(body.nickname, room.players[s].nickname);
+            this._saveRoom(room);
+            return { ok: true, slot: s, clientId, reconnected: true, room: this._sanitizeRoom(room), serverTime: now };
+          }
+        }
+        if (room.phase === 'playing' || room.phase === 'countdown') {
+          if (pruned) this._saveRoom(room);
+          return { ok: false, error: 'GAME_IN_PROGRESS', message: '이미 게임이 진행 중인 방입니다.' };
+        }
+        const assigned = slots.find((s) => !room.players[s]);
+        if (!assigned) {
+          if (pruned) this._saveRoom(room);
+          return { ok: false, error: 'ROOM_FULL', message: `${room.maxPlayers}인 방 정원이 가득 찼습니다.` };
+        }
+        room.players[assigned] = {
+          slot: assigned,
+          clientId,
+          userId: body.userId || null,
+          nickname: sanitizeNickname(body.nickname, `플레이어 ${slots.indexOf(assigned) + 1}`),
+          ready: false,
+          joinedAt: now,
+          lastSeen: now
+        };
+        if (room.seriesScores[assigned] == null) room.seriesScores[assigned] = 0;
+        this._appendEvent(room, assigned, 'player_joined', { slot: assigned, nickname: room.players[assigned].nickname });
+        this._saveRoom(room);
+        return { ok: true, slot: assigned, clientId, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'probe_room':
+      case 'sync_state': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        return { ok: true, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'update_settings': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        if (body.slot !== 'host') return { ok: false, error: 'FORBIDDEN', message: '방장만 설정을 변경할 수 있습니다.' };
+        const patch = body.settings || {};
+        if (patch.gameId) room.settings.gameId = String(patch.gameId);
+        if (patch.matchFormat) room.settings.matchFormat = String(patch.matchFormat);
+        if (Array.isArray(patch.medleyGames)) room.settings.medleyGames = patch.medleyGames.slice(0, 7);
+        if (typeof patch.medleyIndex === 'number') room.settings.medleyIndex = patch.medleyIndex;
+        if (patch.omokTimeoutMode) room.settings.omokTimeoutMode = String(patch.omokTimeoutMode);
+        this._appendEvent(room, 'host', 'settings_updated', { settings: room.settings });
+        this._saveRoom(room);
+        return { ok: true, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'set_ready': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        const slot = String(body.slot || '');
+        if (!room.players[slot]) return { ok: false, error: 'PLAYER_NOT_FOUND', message: '참여자 정보를 찾을 수 없습니다.' };
+        room.players[slot].ready = Boolean(body.ready);
+        room.players[slot].lastSeen = now;
+        this._appendEvent(room, slot, 'ready_changed', { slot, ready: room.players[slot].ready });
+        this._saveRoom(room);
+        return { ok: true, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'leave_room': {
+        const code = normalizeCode(body.code);
+        const room = this._getRoom(code);
+        if (!room) return { ok: true, serverTime: now };
+        const slot = String(body.slot || '');
+        if (room.players[slot]) {
+          delete room.players[slot];
+          if (room.rematchVotes) delete room.rematchVotes[slot];
+          this._appendEvent(room, slot, 'player_left', { slot });
+        }
+        if (Object.keys(room.players).length === 0) {
+          this._remove(PREFIX + code);
+          this._trackActiveRoom(code, false);
+          this._notify(code);
+          return { ok: true, closed: true, serverTime: now };
+        }
+        this._promoteHostIfNeeded(room);
+        this._saveRoom(room);
+        return { ok: true, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'heartbeat': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        if (room.players[body.slot]) room.players[body.slot].lastSeen = now;
+        this._pruneGhosts(room, now);
+        if (Object.keys(room.players).length === 0) {
+          this._remove(PREFIX + room.code);
+          this._trackActiveRoom(room.code, false);
+          return { ok: false, error: 'ROOM_CLOSED', message: '방이 종료되었습니다.' };
+        }
+        this._saveRoom(room);
+        return { ok: true, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'push_event': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        const fromSlot = String(body.slot || 'host');
+        const type = String(body.type || '');
+        const payload = body.payload || {};
+        if (room.players[fromSlot]) room.players[fromSlot].lastSeen = now;
+
+        if (type === 'phase_change' && payload.phase) {
+          room.phase = String(payload.phase);
+          if (room.phase !== 'result') room.rematchVotes = {};
+        }
+        if (type === 'start_match') {
+          room.phase = 'countdown';
+          room.rematchVotes = {};
+        }
+        if (type === 'round_result' && payload) {
+          if (payload.winnerSlot) {
+            room.seriesScores[payload.winnerSlot] = (room.seriesScores[payload.winnerSlot] || 0) + 1;
+            if (room.streak && room.streak.slot === payload.winnerSlot) {
+              room.streak.count += 1;
+            } else {
+              room.streak = { slot: payload.winnerSlot, count: 1 };
+            }
+          }
+          room.phase = payload.phase ? String(payload.phase) : 'result';
+          this._recordMatchStats(room, payload.winnerSlot || null, payload.reason || '');
+        }
+
+        const evt = this._appendEvent(room, fromSlot, type, payload);
+
+        if (type === 'rematch_vote') {
+          room.rematchVotes = room.rematchVotes || {};
+          room.rematchVotes[fromSlot] = true;
+          const active = Object.keys(room.players);
+          if (active.length > 0 && active.every((s) => Boolean(room.rematchVotes[s]))) {
+            room.rematchVotes = {};
+            room.phase = 'countdown';
+            this._appendEvent(room, 'system', 'rematch_approved', {
+              roundToken: `${now}_${room.seq}`,
+              seriesScores: room.seriesScores,
+              streak: room.streak
+            });
+          }
+        }
+
+        this._saveRoom(room);
+        return { ok: true, seq: evt.seq, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'poll_events': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        const lastSeq = Number(body.lastSeq || 0);
+        const lastSignalId = Number(body.lastSignalId || 0);
+        const mySlot = String(body.slot || '');
+        const events = room.events.filter((e) => e.seq > lastSeq);
+        const rtcSignals = (room.rtcSignals || []).filter((s) => s.id > lastSignalId && (!s.toSlot || s.toSlot === mySlot));
+        return { ok: true, events, rtcSignals, room: this._sanitizeRoom(room), serverTime: now };
+      }
+
+      case 'quick_match': {
+        const clientId = String(body.clientId || '');
+        if (!clientId) return { ok: false, error: 'INVALID_CLIENT', message: '클라이언트 ID가 필요합니다.' };
+        const nickname = sanitizeNickname(body.nickname, '플레이어');
+        const userId = body.userId || null;
+        const existing = this._load(QM_MATCH_PREFIX + clientId);
+        if (existing) {
+          this._remove(QM_MATCH_PREFIX + clientId);
+          const r = this._getRoom(existing.code);
+          if (r) return { ok: true, matched: true, slot: existing.slot, room: this._sanitizeRoom(r), serverTime: now };
+        }
+        const queue = (this._load(QM_KEY) || []).filter((q) => now - q.ts <= QM_STALE_MS && q.clientId !== clientId);
+        if (queue.length > 0) {
+          const partner = queue.shift();
+          this._save(QM_KEY, queue);
+          const room = this._createRoomRecord(2, partner.clientId, partner.nickname, now, partner.userId || null);
+          room.players.guest = {
+            slot: 'guest',
+            clientId,
+            userId,
+            nickname,
+            ready: false,
+            joinedAt: now,
+            lastSeen: now
+          };
+          room.seriesScores.guest = 0;
+          this._appendEvent(room, 'guest', 'player_joined', { slot: 'guest', nickname });
+          this._saveRoom(room);
+          this._save(QM_MATCH_PREFIX + partner.clientId, { code: room.code, slot: 'host', ts: now });
+          return { ok: true, matched: true, slot: 'guest', room: this._sanitizeRoom(room), serverTime: now };
+        }
+        queue.push({ clientId, userId, nickname, ts: now });
+        this._save(QM_KEY, queue);
+        return { ok: true, matched: false, waiting: true, serverTime: now };
+      }
+
+      case 'rtc_signal': {
+        const room = this._getRoom(body.code);
+        if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+        room.signalSeq = (room.signalSeq || 0) + 1;
+        const sig = {
+          id: room.signalSeq,
+          ts: now,
+          fromSlot: String(body.slot || ''),
+          toSlot: String(body.toSlot || ''),
+          signal: body.signal || {}
+        };
+        room.rtcSignals = room.rtcSignals || [];
+        room.rtcSignals.push(sig);
+        if (room.rtcSignals.length > 120) room.rtcSignals = room.rtcSignals.slice(-120);
+        this._saveRoom(room);
+        return { ok: true, id: sig.id, serverTime: now };
+      }
+
+      default:
+        return { ok: false, error: 'UNKNOWN_ACTION', message: `알 수 없는 액션: ${action}` };
+    }
+  }
+}

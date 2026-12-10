@@ -1,0 +1,231 @@
+/**
+ * 121종 전체 미니게임 레지스트리
+ */
+
+import { GAME_BY_ID } from './catalog.js';
+import {
+  OmokGame,
+  Connect4Game,
+  OthelloGame,
+  Connect6Game,
+  UltimateTTTGame,
+  MiniQuoridorGame,
+  HexGame,
+  CheckersGame,
+  DotsBoxesGame,
+  ChainReactionGame
+} from './engines/two-player-board.js';
+
+import {
+  NumberBaseballGame,
+  BattleshipGame,
+  MemoryMatchGame,
+  MinesweeperFlagGame,
+  ColorFloodGame,
+  MancalaGame,
+  NimGame,
+  YahtzeeDiceGame,
+  SlidingPuzzleGame,
+  DobbleMatchGame,
+  NeonMazeGame,
+  WordChainGame,
+  Blackjack21Game,
+  BluffHiLoGame,
+  RpsDuelGame,
+  BombPassGame
+} from './engines/two-player-puzzle.js';
+
+import {
+  PongGame,
+  AirHockeyGame,
+  TugOfWarGame,
+  SumoPushGame,
+  TankDuelGame,
+  TronSnakeGame,
+  WhackMoleGame,
+  MeteorDodgeGame,
+  ReactionDuelGame,
+  TypingDuelGame,
+  MentalMathGame,
+  PenaltyShootoutGame,
+  WindArcheryGame,
+  BrickBreakerGame,
+  SpeedDartsGame
+} from './engines/two-player-arcade.js';
+
+import {
+  PartySumoGame,
+  PartyCoinGrabGame,
+  PartyKothGame,
+  PartyBombTagGame,
+  QuadAirHockeyGame,
+  PartyLaserDodgeGame,
+  PartyDash100mGame,
+  PartyRlglGame,
+  PartyStarCatchGame,
+  PartyRhythmGame,
+  PartyTowerGame,
+  PartyPowerCrashGame
+} from './engines/party-arcade.js';
+
+import {
+  PartyStroopGame,
+  PartyStop777Game,
+  PartyMinorityGame,
+  PartyGemAuctionGame,
+  PartyConnect4BingoGame,
+  PartyUniqueLowestGame,
+  PartyPatternMemoryGame,
+  PartyColorHuntGame,
+  PartyBingo5x5Game,
+  PartyDiceBattleGame,
+  PartyHighCardGame,
+  PartyTreasureDigGame,
+  PartyMysteryBoxGame,
+  PartyLiarVoteGame,
+  PartySplitStealGame,
+  PartyHiddenEmojiGame,
+  PartyFlashNumberGame,
+  PartyChosungQuizGame
+} from './engines/party-mind.js';
+
+export const ENGINE_MAP = {
+  // 2P (41)
+  'omok': OmokGame,
+  'connect4': Connect4Game,
+  'othello': OthelloGame,
+  'number-baseball': NumberBaseballGame,
+  'battleship': BattleshipGame,
+  'memory-2p': MemoryMatchGame,
+  'dots-boxes': DotsBoxesGame,
+  'penalty-kick': PenaltyShootoutGame,
+  'pong': PongGame,
+  'air-hockey': AirHockeyGame,
+  'tug-of-war': TugOfWarGame,
+  'sumo-2p': SumoPushGame,
+  'tank-duel': TankDuelGame,
+  'tron-2p': TronSnakeGame,
+  'whack-mole-2p': WhackMoleGame,
+  'meteor-2p': MeteorDodgeGame,
+  'reaction-2p': ReactionDuelGame,
+  'typing-2p': TypingDuelGame,
+  'rps-duel': RpsDuelGame,
+  'bomb-pass-2p': BombPassGame,
+  'math-2p': MentalMathGame,
+  'hex-7x7': HexGame,
+  'mancala': MancalaGame,
+  'nim-stones': NimGame,
+  'checkers': CheckersGame,
+  'minesweeper-flag': MinesweeperFlagGame,
+  'color-flood': ColorFloodGame,
+  'wind-archery': WindArcheryGame,
+  'brick-breaker-2p': BrickBreakerGame,
+  'word-chain': WordChainGame,
+  'blackjack-2p': Blackjack21Game,
+  'connect6': Connect6Game,
+  'ultimate-ttt': UltimateTTTGame,
+  'mini-quoridor': MiniQuoridorGame,
+  'yahtzee-2p': YahtzeeDiceGame,
+  'speed-darts-2p': SpeedDartsGame,
+  'sliding-puzzle': SlidingPuzzleGame,
+  'chain-reaction': ChainReactionGame,
+  'bluff-hilo': BluffHiLoGame,
+  'dobble-2p': DobbleMatchGame,
+  'neon-maze': NeonMazeGame,
+
+  // 3P (40)
+  'sumo-3p': PartySumoGame,
+  'meteor-3p': MeteorDodgeGame,
+  'coin-grab-3p': PartyCoinGrabGame,
+  'koth-3p': PartyKothGame,
+  'bomb-tag-3p': PartyBombTagGame,
+  'tron-3p': TronSnakeGame,
+  'mole-3p': WhackMoleGame,
+  'dash-100m-3p': PartyDash100mGame,
+  'rlgl-3p': PartyRlglGame,
+  'bomb-pass-3p': BombPassGame,
+  'reaction-3p': ReactionDuelGame,
+  'math-3p': MentalMathGame,
+  'typing-3p': TypingDuelGame,
+  'stroop-3p': PartyStroopGame,
+  'stop-777-3p': PartyStop777Game,
+  'flip-mind-3p': PartyMinorityGame,
+  'gem-auction-3p': PartyGemAuctionGame,
+  'connect4-3p': PartyConnect4BingoGame,
+  'memory-3p': MemoryMatchGame,
+  'unique-lowest-3p': PartyUniqueLowestGame,
+  'laser-3p': PartyLaserDodgeGame,
+  'star-catch-3p': PartyStarCatchGame,
+  'rhythm-3p': PartyRhythmGame,
+  'pattern-3p': PartyPatternMemoryGame,
+  'color-hunt-3p': PartyColorHuntGame,
+  'bingo-3p': PartyBingo5x5Game,
+  'dice-3p': PartyDiceBattleGame,
+  'highcard-3p': PartyHighCardGame,
+  'treasure-3p': PartyTreasureDigGame,
+  'liar-3p': PartyLiarVoteGame,
+  'split-steal-3p': PartySplitStealGame,
+  'blackjack-3p': Blackjack21Game,
+  'odd-emoji-3p': PartyHiddenEmojiGame,
+  'flash-num-3p': PartyFlashNumberGame,
+  'chosung-3p': PartyChosungQuizGame,
+  'tower-3p': PartyTowerGame,
+  'darts-3p': SpeedDartsGame,
+  'yahtzee-3p': YahtzeeDiceGame,
+  'power-crash-3p': PartyPowerCrashGame,
+  'mystery-box-3p': PartyMysteryBoxGame,
+
+  // 4P (40)
+  'sumo-4p': PartySumoGame,
+  'meteor-4p': MeteorDodgeGame,
+  'coin-grab-4p': PartyCoinGrabGame,
+  'koth-4p': PartyKothGame,
+  'bomb-tag-4p': PartyBombTagGame,
+  'tron-4p': TronSnakeGame,
+  'quad-air-hockey': QuadAirHockeyGame,
+  'laser-4p': PartyLaserDodgeGame,
+  'mole-4p': WhackMoleGame,
+  'dash-100m-4p': PartyDash100mGame,
+  'rlgl-4p': PartyRlglGame,
+  'reaction-4p': ReactionDuelGame,
+  'math-4p': MentalMathGame,
+  'stroop-4p': PartyStroopGame,
+  'typing-4p': TypingDuelGame,
+  'stop-777-4p': PartyStop777Game,
+  'rhythm-4p': PartyRhythmGame,
+  'pattern-4p': PartyPatternMemoryGame,
+  'hilo-predict-4p': BluffHiLoGame,
+  'bomb-pass-4p': BombPassGame,
+  'gem-auction-4p': PartyGemAuctionGame,
+  'unique-lowest-4p': PartyUniqueLowestGame,
+  'minority-4p': PartyMinorityGame,
+  'memory-4p': MemoryMatchGame,
+  'bingo-4p': PartyBingo5x5Game,
+  'dice-4p': PartyDiceBattleGame,
+  'highcard-4p': PartyHighCardGame,
+  'treasure-4p': PartyTreasureDigGame,
+  'liar-4p': PartyLiarVoteGame,
+  'quad-connect': PartyConnect4BingoGame,
+  'split-steal-4p': PartySplitStealGame,
+  'blackjack-4p': Blackjack21Game,
+  'odd-emoji-4p': PartyHiddenEmojiGame,
+  'flash-num-4p': PartyFlashNumberGame,
+  'chosung-4p': PartyChosungQuizGame,
+  'tower-4p': PartyTowerGame,
+  'darts-4p': SpeedDartsGame,
+  'yahtzee-4p': YahtzeeDiceGame,
+  'power-crash-4p': PartyPowerCrashGame,
+  'mystery-box-4p': PartyMysteryBoxGame
+};
+
+export function createGameInstance(gameId, ctx) {
+  const meta = GAME_BY_ID.get(gameId);
+  if (!meta) {
+    throw new Error(`알 수 없는 게임 ID: ${gameId}`);
+  }
+  const EngineClass = ENGINE_MAP[gameId] || (meta.engineId ? ENGINE_MAP[meta.engineId] : null);
+  if (!EngineClass) {
+    throw new Error(`게임 엔진이 연결되지 않았습니다: ${gameId}`);
+  }
+  return new EngineClass({ ...ctx, meta });
+}

@@ -1,0 +1,11 @@
+{
+  "name": "duel-arena",
+  "version": "1.0.0",
+  "description": "DUEL ARENA - 2, 3, 4-Player Online Minigame Platform (121 Games) for GitHub Pages + Google Apps Script",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/run-all.mjs"
+  },
+  "keywords": ["minigames", "multiplayer", "webrtc", "google-apps-script", "github-pages"],
+  "license": "MIT"
+}

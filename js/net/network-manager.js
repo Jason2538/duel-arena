@@ -1,0 +1,554 @@
+/**
+ * 통합 하이브리드 네트워크 매니저
+ * - GAS HTTP + 로컬 멀티탭 자동 전환
+ * - 회원 인증/세션(Drive DB), 랭킹, 관리자 API 통합 제공
+ * - 적응형 폴링 (활성 300ms / 대기 800ms) + BroadcastChannel 즉시 깨우기
+ */
+
+import { GAS_WEBAPP_URL, NET_CONFIG } from '../config.js';
+import { GasTransport } from './transport-gas.js';
+import { LocalTransport } from './transport-local.js';
+import { RtcMesh } from './rtc-mesh.js';
+
+const CLIENT_ID_KEY = 'duel_arena_client_id';
+const NICK_KEY = 'duel_arena_nickname';
+const AUTH_TOKEN_KEY = 'duel_arena_auth_token';
+
+function getOrCreateClientId() {
+  try {
+    let id = sessionStorage.getItem(CLIENT_ID_KEY);
+    if (!id) {
+      id = 'c_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      sessionStorage.setItem(CLIENT_ID_KEY, id);
+    }
+    return id;
+  } catch (_) {
+    return 'c_' + Math.random().toString(36).slice(2, 10);
+  }
+}
+
+export class NetworkManager extends EventTarget {
+  constructor() {
+    super();
+    this.isLocalMode = !GAS_WEBAPP_URL;
+    this.transport = this.isLocalMode ? new LocalTransport() : new GasTransport(GAS_WEBAPP_URL);
+    this.clientId = getOrCreateClientId();
+    this.nickname = this._loadNickname();
+    this.authToken = this._loadAuthToken();
+    this.currentUser = null;
+    this.systemConfig = {
+      announcement: '',
+      allowSignup: true,
+      maintenanceMode: false,
+      disabledGames: [],
+      featuredGames: []
+    };
+
+    this.room = null;
+    this.slot = null;
+    this.lastSeq = 0;
+    this.lastSignalId = 0;
+    this.lastVersion = 0;
+    this.seenSeqs = new Set();
+    this.serverOffsetMs = 0;
+    this.pollTimer = null;
+    this.heartbeatTimer = null;
+    this.activeMode = false;
+    this.rtc = null;
+    this.rtcMode = 'idle';
+    this.qmTimer = null;
+    this._pollingInFlight = false;
+
+    if (this.isLocalMode && this.transport.channel) {
+      this.transport.channel.addEventListener('message', (e) => {
+        if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
+          this.pollNow();
+        }
+      });
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.room) {
+          this.resync();
+        }
+      });
+    }
+  }
+
+  _loadNickname() {
+    try {
+      return localStorage.getItem(NICK_KEY) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  _loadAuthToken() {
+    try {
+      return localStorage.getItem(AUTH_TOKEN_KEY) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  _saveAuthToken(token) {
+    this.authToken = token || '';
+    try {
+      if (this.authToken) localStorage.setItem(AUTH_TOKEN_KEY, this.authToken);
+      else localStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch (_) {}
+  }
+
+  _applyAuthResponse(res) {
+    if (res.system) {
+      this.systemConfig = res.system;
+      this._emit('system', { system: this.systemConfig });
+    }
+    if (res.ok && res.user) {
+      this.currentUser = res.user;
+      if (res.token) this._saveAuthToken(res.token);
+      if (res.user.nickname) this.setNickname(res.user.nickname);
+      this._emit('auth', { user: this.currentUser });
+    }
+    return res;
+  }
+
+  setNickname(name) {
+    this.nickname = String(name || '').trim().slice(0, 16);
+    try {
+      localStorage.setItem(NICK_KEY, this.nickname);
+    } catch (_) {}
+  }
+
+  getServerNow() {
+    return Date.now() + this.serverOffsetMs;
+  }
+
+  getPingText() {
+    const ms = this.transport.lastPingMs || 1;
+    if (this.isLocalMode) return `로컬 멀티탭 · ${ms}ms`;
+    if (this.rtcMode === 'webrtc') return `WebRTC · ${ms}ms`;
+    return `GAS · ${ms}ms`;
+  }
+
+  _emit(name, detail = {}) {
+    this.dispatchEvent(new CustomEvent(name, { detail }));
+  }
+
+  _updateServerClock(serverTime) {
+    if (typeof serverTime === 'number' && serverTime > 0) {
+      this.serverOffsetMs = serverTime - Date.now();
+    }
+  }
+
+  // ----- Auth API -----
+  async register({ username, password, nickname }) {
+    const res = await this.transport.request('auth_register', { username, password, nickname });
+    return this._applyAuthResponse(res);
+  }
+
+  async login({ username, password }) {
+    const res = await this.transport.request('auth_login', { username, password });
+    return this._applyAuthResponse(res);
+  }
+
+  async fetchMe() {
+    const res = await this.transport.request('auth_me', { token: this.authToken });
+    if (res.system) {
+      this.systemConfig = res.system;
+      this._emit('system', { system: this.systemConfig });
+    }
+    if (res.ok && res.user) {
+      this.currentUser = res.user;
+      if (res.user.nickname) this.setNickname(res.user.nickname);
+      this._emit('auth', { user: this.currentUser });
+    } else {
+      this.currentUser = null;
+      this._saveAuthToken('');
+      this._emit('auth', { user: null });
+    }
+    return res;
+  }
+
+  async logout() {
+    if (this.room) await this.leaveRoom();
+    try {
+      await this.transport.request('auth_logout', { token: this.authToken });
+    } catch (_) {}
+    this.currentUser = null;
+    this._saveAuthToken('');
+    this._emit('auth', { user: null });
+  }
+
+  // ----- Rankings API -----
+  async getRankings({ filter = 'all', sortBy = 'rating', limit = 50 } = {}) {
+    return this.transport.request('get_rankings', {
+      filter,
+      sortBy,
+      limit,
+      token: this.authToken
+    });
+  }
+
+  // ----- Admin API -----
+  async adminOverview() {
+    const res = await this.transport.request('admin_overview', { token: this.authToken });
+    if (res.ok && res.system) {
+      this.systemConfig = res.system;
+      this._emit('system', { system: this.systemConfig });
+    }
+    return res;
+  }
+
+  async adminListUsers(query = '') {
+    return this.transport.request('admin_list_users', { token: this.authToken, query });
+  }
+
+  async adminUpdateUser(userId, patch) {
+    return this.transport.request('admin_update_user', { token: this.authToken, userId, patch });
+  }
+
+  async adminDeleteUser(userId) {
+    return this.transport.request('admin_delete_user', { token: this.authToken, userId });
+  }
+
+  async adminCloseRoom(code) {
+    return this.transport.request('admin_close_room', { token: this.authToken, code });
+  }
+
+  async adminUpdateSystem(patch) {
+    const res = await this.transport.request('admin_update_system', { token: this.authToken, patch });
+    if (res.ok && res.system) {
+      this.systemConfig = res.system;
+      this._emit('system', { system: this.systemConfig });
+    }
+    return res;
+  }
+
+  async adminResetRankings() {
+    return this.transport.request('admin_reset_rankings', { token: this.authToken });
+  }
+
+  // ----- Room State & Polling -----
+  _applyRoomSnapshot(room) {
+    if (!room) return;
+    if (this.room && this.room.code === room.code && typeof room.version === 'number') {
+      if (room.version < this.lastVersion) {
+        return;
+      }
+      this.lastVersion = room.version;
+    } else {
+      this.lastVersion = room.version || 1;
+    }
+
+    if (room.players) {
+      for (const [s, p] of Object.entries(room.players)) {
+        if (p && p.clientId === this.clientId) {
+          this.slot = s;
+          break;
+        }
+      }
+    }
+
+    this.room = room;
+    this._emit('room', { room: this.room, slot: this.slot });
+  }
+
+  async createRoom(maxPlayers, nickname) {
+    this.setNickname(nickname);
+    const res = await this.transport.request('create_room', {
+      maxPlayers: Number(maxPlayers),
+      clientId: this.clientId,
+      userId: this.currentUser?.id || null,
+      nickname: this.nickname || this.currentUser?.nickname || '호스트'
+    });
+    if (res.ok) {
+      this._enterRoomState(res);
+    }
+    return res;
+  }
+
+  async probeRoom(code) {
+    return this.transport.request('probe_room', { code });
+  }
+
+  async joinRoom(code, nickname) {
+    this.setNickname(nickname);
+    const res = await this.transport.request('join_room', {
+      code,
+      clientId: this.clientId,
+      userId: this.currentUser?.id || null,
+      nickname: this.nickname || this.currentUser?.nickname || '플레이어'
+    });
+    if (res.ok) {
+      this._enterRoomState(res);
+    }
+    return res;
+  }
+
+  startQuickMatch(nickname, onMatched, onError) {
+    this.stopQuickMatch();
+    this.setNickname(nickname);
+    const pollQm = async () => {
+      try {
+        const res = await this.transport.request('quick_match', {
+          clientId: this.clientId,
+          userId: this.currentUser?.id || null,
+          nickname: this.nickname || this.currentUser?.nickname || '도전자'
+        });
+        if (!res.ok) {
+          this.stopQuickMatch();
+          if (onError) onError(res.message || '빠른 매칭 오류');
+          return;
+        }
+        if (res.matched && res.room) {
+          this.stopQuickMatch();
+          this._enterRoomState(res);
+          if (onMatched) onMatched(res);
+        }
+      } catch (err) {
+        this.stopQuickMatch();
+        if (onError) onError(String(err));
+      }
+    };
+    pollQm();
+    this.qmTimer = setInterval(pollQm, 900);
+  }
+
+  stopQuickMatch() {
+    if (this.qmTimer) {
+      clearInterval(this.qmTimer);
+      this.qmTimer = null;
+    }
+  }
+
+  _enterRoomState(res) {
+    this.slot = res.slot;
+    this.lastSeq = res.room.seq || 0;
+    this.lastSignalId = 0;
+    this.lastVersion = res.room.version || 1;
+    this.seenSeqs.clear();
+    this._updateServerClock(res.serverTime);
+    this._applyRoomSnapshot(res.room);
+    this.startPolling();
+  }
+
+  setActiveMode(isActive) {
+    this.activeMode = Boolean(isActive);
+    if (this.room) {
+      this._scheduleNextPoll();
+    }
+  }
+
+  startPolling() {
+    this.stopPolling();
+    this._scheduleNextPoll();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.room && this.slot) {
+        this.transport.request('heartbeat', {
+          code: this.room.code,
+          slot: this.slot
+        }).then((res) => {
+          if (res.ok && res.room) {
+            this._updateServerClock(res.serverTime);
+            this._applyRoomSnapshot(res.room);
+          }
+        }).catch(() => {});
+      }
+    }, NET_CONFIG.HEARTBEAT_MS);
+  }
+
+  stopPolling() {
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  _scheduleNextPoll() {
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    if (!this.room) return;
+    const delay = (this.activeMode || this.room.phase === 'playing' || this.room.phase === 'countdown')
+      ? NET_CONFIG.POLL_ACTIVE_MS
+      : NET_CONFIG.POLL_IDLE_MS;
+    this.pollTimer = setTimeout(() => this.pollNow(), delay);
+  }
+
+  async pollNow() {
+    if (!this.room || !this.slot || this._pollingInFlight) return;
+    this._pollingInFlight = true;
+    try {
+      const res = await this.transport.request('poll_events', {
+        code: this.room.code,
+        slot: this.slot,
+        lastSeq: this.lastSeq,
+        lastSignalId: this.lastSignalId
+      });
+      if (res.ok) {
+        this._updateServerClock(res.serverTime);
+        if (res.room) this._applyRoomSnapshot(res.room);
+        if (Array.isArray(res.events)) {
+          for (const evt of res.events) {
+            if (evt.seq <= this.lastSeq || this.seenSeqs.has(evt.seq)) continue;
+            this.seenSeqs.add(evt.seq);
+            if (this.seenSeqs.size > 400) {
+              const first = this.seenSeqs.values().next().value;
+              this.seenSeqs.delete(first);
+            }
+            this.lastSeq = evt.seq;
+            this._emit('event', evt);
+          }
+        }
+        if (Array.isArray(res.rtcSignals)) {
+          for (const sig of res.rtcSignals) {
+            if (sig.id > this.lastSignalId) {
+              this.lastSignalId = sig.id;
+              if (this.rtc) {
+                this.rtc.handleSignal(sig.fromSlot, sig.signal);
+              }
+            }
+          }
+        }
+        this._emit('ping', { text: this.getPingText() });
+      }
+    } catch (_) {
+    } finally {
+      this._pollingInFlight = false;
+      this._scheduleNextPoll();
+    }
+  }
+
+  async resync() {
+    if (!this.room) return;
+    const res = await this.transport.request('sync_state', { code: this.room.code });
+    if (res.ok && res.room) {
+      this._updateServerClock(res.serverTime);
+      this._applyRoomSnapshot(res.room);
+    }
+    this.pollNow();
+  }
+
+  async updateSettings(settings) {
+    if (!this.room || this.slot !== 'host') return { ok: false };
+    const res = await this.transport.request('update_settings', {
+      code: this.room.code,
+      slot: this.slot,
+      settings
+    });
+    if (res.ok && res.room) this._applyRoomSnapshot(res.room);
+    return res;
+  }
+
+  async setReady(ready) {
+    if (!this.room || !this.slot) return { ok: false };
+    const res = await this.transport.request('set_ready', {
+      code: this.room.code,
+      slot: this.slot,
+      ready: Boolean(ready)
+    });
+    if (res.ok && res.room) this._applyRoomSnapshot(res.room);
+    return res;
+  }
+
+  async sendEvent(type, payload = {}) {
+    if (!this.room || !this.slot) return { ok: false };
+    const res = await this.transport.request('push_event', {
+      code: this.room.code,
+      slot: this.slot,
+      type,
+      payload
+    });
+    if (res.ok && res.room) {
+      this._updateServerClock(res.serverTime);
+      this._applyRoomSnapshot(res.room);
+    }
+    return res;
+  }
+
+  async leaveRoom() {
+    this.closeRtc();
+    const code = this.room?.code;
+    const slot = this.slot;
+    this.stopPolling();
+    this.room = null;
+    this.slot = null;
+    if (code && slot) {
+      try {
+        await this.transport.request('leave_room', { code, slot });
+      } catch (_) {}
+    }
+    this._emit('left', {});
+  }
+
+  async sendChat(text) {
+    const clean = String(text || '').trim().slice(0, 120);
+    if (!clean) return;
+    return this.sendEvent('chat', { text: clean, nickname: this.room?.players?.[this.slot]?.nickname || this.slot });
+  }
+
+  async sendEmote(emoji) {
+    return this.sendEvent('emote', { emoji });
+  }
+
+  async voteRematch() {
+    return this.sendEvent('rematch_vote', {});
+  }
+
+  startRtcSession(onRealtimeData) {
+    this.closeRtc();
+    if (!this.room || !this.slot) return;
+    const isHost = this.slot === 'host';
+    const allSlots = Object.keys(this.room.players || {});
+    const peerSlots = isHost ? allSlots.filter((s) => s !== 'host') : ['host'];
+
+    if (this.isLocalMode) {
+      this.rtcMode = 'gas-fallback';
+      return;
+    }
+
+    this.rtcMode = 'connecting';
+    this.rtc = new RtcMesh({
+      mySlot: this.slot,
+      isHost,
+      peerSlots,
+      sendSignal: (toSlot, signal) => {
+        if (!this.room) return;
+        this.transport.request('rtc_signal', {
+          code: this.room.code,
+          slot: this.slot,
+          toSlot,
+          signal
+        }).catch(() => {});
+      },
+      onData: (fromSlot, msg) => {
+        onRealtimeData(fromSlot, msg);
+      },
+      onStatusChange: (mode) => {
+        this.rtcMode = mode;
+        this._emit('ping', { text: this.getPingText() });
+      }
+    });
+    this.rtc.start();
+  }
+
+  sendRealtime(payload, targetSlot = null) {
+    if (this.rtc && this.rtcMode === 'webrtc') {
+      if (this.rtc.send(payload, targetSlot)) return true;
+    }
+    this.sendEvent('rt_delta', payload).catch(() => {});
+    return false;
+  }
+
+  closeRtc() {
+    if (this.rtc) {
+      this.rtc.close();
+      this.rtc = null;
+    }
+    this.rtcMode = 'idle';
+  }
+}
