@@ -484,6 +484,7 @@ export class GameShellController {
       if (this.network.room) this._renderResultScores(this.network.room);
     } else if (evt.type === 'rematch_approved') {
       this.resultModal?.classList.add('hidden');
+      if (this.rematchBtn) this.rematchBtn.disabled = false;
       const room = this.network.room;
       if (room) {
         this.startMatch({
@@ -493,8 +494,15 @@ export class GameShellController {
         });
       }
     } else if (evt.type === 'round_result') {
-      if (this.network.room && !this.resultModal?.classList.contains('hidden')) {
-        this._renderResultScores(this.network.room, evt.payload?.winnerSlot);
+      if (this.network.room) {
+        if (this.resultModal?.classList.contains('hidden')) {
+          if (this.activeGame) this.activeGame.finished = true;
+          if (evt.payload?.winnerSlot === this.network.slot) sound.play('win');
+          else sound.play('lose');
+          this._showResultModal(evt.payload?.winnerSlot, evt.payload?.reason);
+        } else {
+          this._renderResultScores(this.network.room, evt.payload?.winnerSlot);
+        }
       }
     } else if (evt.type === 'phase_change' && evt.payload?.phase === 'lobby') {
       this.resultModal?.classList.add('hidden');

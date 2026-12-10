@@ -154,6 +154,10 @@ async function boot() {
     onStartMatch: (payload) => {
       switchView('#view-game');
       gameShell.startMatch(payload);
+    },
+    onStartWithAi: ({ gameId }) => {
+      switchView('#view-game');
+      gameShell.startAiPractice({ gameId, difficulty: lobbyCtrl.aiDifficulty });
     }
   });
 
@@ -257,13 +261,21 @@ async function boot() {
     }
   });
 
+  // Apply ?gas=URL from invite link before session restore so invited friends join the same GAS backend
+  const params = new URLSearchParams(window.location.search);
+  const gasParam = params.get('gas');
+  if (gasParam && /^https:\/\/script\.google\.com\/macros\//i.test(gasParam)) {
+    const updatedPing = network.setGasUrl(gasParam);
+    if (pingTextEl) pingTextEl.textContent = updatedPing;
+    settingsCtrl.syncInputs();
+  }
+
   await authCtrl.restoreSession();
   updateAdminNavVisibility();
   renderAnnouncement(network.systemConfig);
   lobbyCtrl.renderCatalog();
 
   // 3) URL trigger (?admin=1 or #admin) or ?room=CODE invite link
-  const params = new URLSearchParams(window.location.search);
   const inviteCode = params.get('room');
   if (inviteCode) {
     if (qs('#input-room-code')) qs('#input-room-code').value = inviteCode.toUpperCase();

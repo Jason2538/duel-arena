@@ -63,15 +63,29 @@ export class NetworkManager extends EventTarget {
     this.rtcMode = 'idle';
     this.qmTimer = null;
     this._pollingInFlight = false;
+    this._pollPending = false;
+    this._lastRtFallbackAt = 0;
 
     this._onBcMessage = (e) => {
       if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
         this.pollNow();
       } else if (e.data?.type === 'qm_changed' && this.qmPollFn) {
         this.qmPollFn();
+      } else if (e.data?.type === 'rt_delta' && this.room && e.data.code === this.room.code) {
+        if (e.data.fromSlot !== this.slot) {
+          this._emit('event', { type: 'rt_delta', fromSlot: e.data.fromSlot, payload: e.data.payload });
+        }
       }
     };
     this._bindLocalChannel();
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', (e) => {
+        if (this.room && e.key === `duel_arena_room_${this.room.code}`) {
+          this.pollNow();
+        }
+      });
+    }
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
@@ -484,6 +498,7 @@ export class NetworkManager extends EventTarget {
   }
 
   stopPolling() {
+    this._pollPending = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -504,7 +519,11 @@ export class NetworkManager extends EventTarget {
   }
 
   async pollNow() {
-    if (!this.room || !this.slot || this._pollingInFlight) return;
+    if (!this.room || !this.slot) return;
+    if (this._pollingInFlight) {
+      this._pollPending = true;
+      return;
+    }
     this._pollingInFlight = true;
     try {
       const res = await this.transport.request('poll_events', {
@@ -513,6 +532,7 @@ export class NetworkManager extends EventTarget {
         lastSeq: this.lastSeq,
         lastSignalId: this.lastSignalId
       });
+      if (!this.room || !this.slot) return;
       if (res.ok) {
         this._updateServerClock(res.serverTime);
         if (res.room) this._applyRoomSnapshot(res.room);
@@ -543,7 +563,13 @@ export class NetworkManager extends EventTarget {
     } catch (_) {
     } finally {
       this._pollingInFlight = false;
-      this._scheduleNextPoll();
+      if (this._pollPending && this.room) {
+        this._pollPending = false;
+        if (this.pollTimer) clearTimeout(this.pollTimer);
+        this.pollTimer = setTimeout(() => this.pollNow(), 0);
+      } else {
+        this._scheduleNextPoll();
+      }
     }
   }
 
@@ -590,6 +616,7 @@ export class NetworkManager extends EventTarget {
     if (res.ok && res.room) {
       this._updateServerClock(res.serverTime);
       this._applyRoomSnapshot(res.room);
+      this.pollNow();
     }
     return res;
   }
@@ -664,6 +691,20 @@ export class NetworkManager extends EventTarget {
     if (this.rtc && this.rtcMode === 'webrtc') {
       if (this.rtc.send(payload, targetSlot)) return true;
     }
+    if (this.isLocalMode && this.transport?.channel && this.room) {
+      try {
+        this.transport.channel.postMessage({
+          type: 'rt_delta',
+          code: this.room.code,
+          fromSlot: this.slot,
+          payload
+        });
+        return true;
+      } catch (_) {}
+    }
+    const now = Date.now();
+    if (now - this._lastRtFallbackAt < 180) return false;
+    this._lastRtFallbackAt = now;
     this.sendEvent('rt_delta', payload).catch(() => {});
     return false;
   }

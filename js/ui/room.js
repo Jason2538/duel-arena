@@ -20,16 +20,20 @@ const CAT_LABELS = {
 };
 
 export class RoomController {
-  constructor({ network, onLeave, onStartMatch }) {
+  constructor({ network, onLeave, onStartMatch, onStartWithAi }) {
     this.network = network;
     this.onLeave = onLeave;
     this.onStartMatch = onStartMatch;
+    this.onStartWithAi = onStartWithAi;
 
     this.pickerMode = 'single'; // 'single' | 'medley'
     this.tempMedley = [];
 
     this.codeEl = qs('#room-code-display');
     this.capEl = qs('#room-capacity-label');
+    this.netBannerEl = qs('#room-net-banner');
+    this.netTextEl = qs('#room-net-text');
+    this.openGuestTabBtn = qs('#btn-open-guest-tab');
     this.slotsEl = qs('#room-slots');
     this.chatLogEl = qs('#room-chat-log');
     this.chatForm = qs('#room-chat-form');
@@ -42,7 +46,9 @@ export class RoomController {
     this.medleyPreviewEl = qs('#medley-list-preview');
     this.omokGroup = qs('#omok-settings-group');
 
+    this.startHintEl = qs('#room-start-hint');
     this.readyBtn = qs('#btn-toggle-ready');
+    this.fillAiBtn = qs('#btn-fill-ai-start');
     this.startBtn = qs('#btn-start-match');
 
     this.pickerModal = qs('#picker-modal');
@@ -54,17 +60,39 @@ export class RoomController {
     this._bindEvents();
   }
 
+  _getInviteUrl() {
+    const code = this.network.room?.code;
+    if (!code) return window.location.href;
+    const base = `${window.location.origin}${window.location.pathname}?room=${code}`;
+    const customGas = this.network.getCustomGasUrl?.() || '';
+    return customGas ? `${base}&gas=${encodeURIComponent(customGas)}` : base;
+  }
+
   _bindEvents() {
     qs('#btn-copy-link')?.addEventListener('click', async () => {
       const code = this.network.room?.code;
       if (!code) return;
-      const url = `${window.location.origin}${window.location.pathname}?room=${code}`;
+      const url = this._getInviteUrl();
       try {
         await navigator.clipboard.writeText(url);
         showToast('초대 링크가 복사되었습니다!', 'success');
       } catch (_) {
         showToast(`방 코드: ${code}`);
       }
+    });
+
+    this.openGuestTabBtn?.addEventListener('click', () => {
+      const url = this._getInviteUrl();
+      sound.play('click');
+      window.open(url, '_blank');
+    });
+
+    this.fillAiBtn?.addEventListener('click', async () => {
+      const gameId = this.network.room?.settings?.gameId || 'omok';
+      sound.play('start');
+      await this.network.leaveRoom();
+      this.clearChat();
+      if (this.onStartWithAi) this.onStartWithAi({ gameId });
     });
 
     qs('#btn-leave-room')?.addEventListener('click', async () => {
@@ -298,17 +326,43 @@ export class RoomController {
       b.disabled = !isHost;
     });
 
-    // Ready & Start button states
+    // Connection & test mode helper banner
+    if (this.netTextEl) {
+      this.netTextEl.textContent = this.network.isLocalMode
+        ? '로컬 멀티탭 모드 · 같은 브라우저 다른 탭에서 방 코드로 참가 가능 (다른 기기 대전은 설정에서 GAS URL 입력)'
+        : '온라인 GAS 서버 연결됨 · 초대 링크로 다른 기기 친구와 실시간 대전 가능';
+    }
+    this.openGuestTabBtn?.classList.toggle('hidden', !this.network.isLocalMode);
+
+    // Ready, AI fill & Start button states
     const me = room.players?.[this.network.slot];
+    const joinedCount = slots.filter((s) => Boolean(room.players?.[s])).length;
+    const full = joinedCount === slots.length;
+    const allReady = slots.every((s) => s === 'host' || Boolean(room.players?.[s]?.ready));
+
     if (this.readyBtn) {
       this.readyBtn.classList.toggle('hidden', isHost);
       this.readyBtn.textContent = me?.ready ? '준비 취소' : '준비하기';
     }
+    if (this.fillAiBtn) {
+      this.fillAiBtn.classList.toggle('hidden', !isHost || full);
+    }
     if (this.startBtn) {
       this.startBtn.classList.toggle('hidden', !isHost);
-      const full = slots.every((s) => Boolean(room.players?.[s]));
-      const allReady = slots.every((s) => s === 'host' || Boolean(room.players?.[s]?.ready));
-      this.startBtn.disabled = !(full && allReady);
+      this.startBtn.disabled = false;
+      this.startBtn.classList.toggle('btn-primary', full && allReady);
+      this.startBtn.classList.toggle('btn-secondary', !(full && allReady));
+    }
+    if (this.startHintEl) {
+      if (!full) {
+        this.startHintEl.textContent = `${joinedCount}/${room.maxPlayers}명 입장 · 친구가 방 코드(${room.code})로 입장할 때까지 대기 중입니다.`;
+      } else if (!allReady) {
+        this.startHintEl.textContent = `${room.maxPlayers}/${room.maxPlayers}명 입장 완료 · 모든 참가자가 [준비하기]를 누르면 시작할 수 있습니다.`;
+      } else {
+        this.startHintEl.textContent = isHost
+          ? '모든 참가자 준비 완료! [게임 시작]을 눌러 바로 시작하세요.'
+          : '준비 완료! 방장이 [게임 시작]을 누르면 곧 시작됩니다.';
+      }
     }
   }
 
