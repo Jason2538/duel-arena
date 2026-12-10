@@ -1,5 +1,7 @@
 /**
  * 전체 랭킹 & 최근 전적 컨트롤러
+ * - 전체/2인/3인/4인 탭 및 정렬 탭 전환 시마다 최신 서버/로컬 데이터 즉시 새로고침
+ * - 인원수별 전적(승/판수/승률) 정확히 표시
  */
 
 import { GAME_BY_ID } from '../games/catalog.js';
@@ -11,9 +13,11 @@ export class RankingController {
     this.network = network;
     this.filter = 'all';
     this.sortBy = 'rating';
+    this._reqSeq = 0;
 
     this.podiumEl = qs('#ranking-podium');
     this.myRankEl = qs('#ranking-my-card');
+    this.updatedAtEl = qs('#ranking-updated-at');
     this.tableBodyEl = qs('#ranking-table-body');
     this.matchesBodyEl = qs('#ranking-matches-body');
 
@@ -46,12 +50,26 @@ export class RankingController {
   }
 
   async refresh() {
+    const seq = ++this._reqSeq;
+    const filter = this.filter;
+    const sortBy = this.sortBy;
+    if (this.updatedAtEl) {
+      this.updatedAtEl.textContent = '불러오는 중...';
+    }
+
     const res = await this.network.getRankings({
-      filter: this.filter,
-      sortBy: this.sortBy,
+      filter,
+      sortBy,
       limit: 50
     });
-    if (!res.ok) return;
+    if (seq !== this._reqSeq || !res.ok) return;
+
+    if (this.updatedAtEl) {
+      const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const label = filter === 'all' ? '전체' : `${filter}인`;
+      this.updatedAtEl.textContent = `${label} 기준 갱신 (${nowStr})`;
+    }
+
     this._renderMyRank(res.myRank, res.myEntry, res.totalRanked);
     this._renderPodium(res.rankings || []);
     this._renderTable(res.rankings || []);
@@ -61,11 +79,14 @@ export class RankingController {
   _renderMyRank(rank, entry, total) {
     if (!this.myRankEl) return;
     if (!entry) {
-      this.myRankEl.textContent = '로그인 후 경기를 완료하면 내 순위가 기록됩니다.';
+      this.myRankEl.textContent = '비회원 상태입니다. 로그인 후 대전하거나 AI 학습 대전을 완료하면 내 순위가 기록됩니다.';
       return;
     }
-    const winRate = entry.gamesPlayed > 0 ? Math.round((entry.wins / entry.gamesPlayed) * 100) : 0;
-    this.myRankEl.innerHTML = `<strong>내 순위 ${rank}위 / ${total}명</strong> · ${escapeHtml(entry.nickname)} · 레이팅 ${entry.rating}점 · ${entry.wins}승 ${entry.losses}패 (승률 ${winRate}%) · 최고 ${entry.bestStreak}연승`;
+    const wins = entry.filterWins ?? entry.wins ?? 0;
+    const games = entry.filterGames ?? entry.gamesPlayed ?? 0;
+    const winRate = entry.filterWinRate ?? (games > 0 ? Math.round((wins / games) * 100) : 0);
+    const losses = Math.max(0, games - wins);
+    this.myRankEl.innerHTML = `<strong>내 순위 ${rank}위 / ${total}명</strong> · ${escapeHtml(entry.nickname)} · 레이팅 ${entry.rating}점 · ${wins}승 ${losses}패 (승률 ${winRate}%) · 최고 ${entry.bestStreak}연승`;
   }
 
   _renderPodium(list) {
@@ -74,11 +95,14 @@ export class RankingController {
     const medals = ['🥇 1위', '🥈 2위', '🥉 3위'];
     for (let i = 0; i < 3; i++) {
       const u = list[i];
-      const card = el('div', { className: `podium-card ${i === 0 ? 'rank-1' : ''}` });
+      const card = el('div', { className: `podium-card rank-${i + 1}` });
       if (u) {
+        const wins = u.filterWins ?? u.wins ?? 0;
+        const games = u.filterGames ?? u.gamesPlayed ?? 0;
+        const losses = Math.max(0, games - wins);
         card.appendChild(el('div', { className: 'hud-sub', textContent: medals[i] }));
         card.appendChild(el('strong', { textContent: u.nickname }));
-        card.appendChild(el('div', { className: 'hud-sub', textContent: `레이팅 ${u.rating} · ${u.wins}승 ${u.losses}패` }));
+        card.appendChild(el('div', { className: 'hud-sub', textContent: `레이팅 ${u.rating} · ${wins}승 ${losses}패` }));
       } else {
         card.appendChild(el('div', { className: 'hud-sub', textContent: medals[i] }));
         card.appendChild(el('div', { className: 'hud-sub', textContent: '도전자를 기다리는 중' }));
@@ -91,17 +115,20 @@ export class RankingController {
     if (!this.tableBodyEl) return;
     this.tableBodyEl.innerHTML = '';
     if (list.length === 0) {
-      this.tableBodyEl.innerHTML = '<tr><td colspan="6">등록된 랭킹 데이터가 없습니다.</td></tr>';
+      this.tableBodyEl.innerHTML = '<tr><td colspan="6">아직 등록된 회원이 없습니다. 회원가입 후 경기를 플레이해 보세요!</td></tr>';
       return;
     }
     list.forEach((u) => {
-      const rate = u.gamesPlayed > 0 ? Math.round((u.wins / u.gamesPlayed) * 100) : 0;
+      const wins = u.filterWins ?? u.wins ?? 0;
+      const games = u.filterGames ?? u.gamesPlayed ?? 0;
+      const losses = Math.max(0, games - wins);
+      const rate = u.filterWinRate ?? (games > 0 ? Math.round((wins / games) * 100) : 0);
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>${u.rank}</td>
         <td><strong>${escapeHtml(u.nickname)}</strong> <span class="hud-sub">@${escapeHtml(u.username)}</span></td>
         <td>${u.rating}</td>
-        <td>${u.wins}승 ${u.losses}패</td>
+        <td>${wins}승 ${losses}패</td>
         <td>${rate}%</td>
         <td>${u.bestStreak}연승</td>
       `;
@@ -113,16 +140,17 @@ export class RankingController {
     if (!this.matchesBodyEl) return;
     this.matchesBodyEl.innerHTML = '';
     if (matches.length === 0) {
-      this.matchesBodyEl.innerHTML = '<tr><td colspan="4">최근 기록된 경기가 없습니다.</td></tr>';
+      this.matchesBodyEl.innerHTML = '<tr><td colspan="4">해당 조건의 최근 경기 기록이 없습니다.</td></tr>';
       return;
     }
     matches.forEach((m) => {
       const gName = GAME_BY_ID.get(m.gameId)?.name || m.gameId;
       const date = new Date(m.ts).toLocaleString('ko-KR', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const tag = m.code === 'AI-MODE' ? ' · AI학습' : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>${escapeHtml(date)}</td>
-        <td>${m.maxPlayers}인 · ${escapeHtml(gName)}</td>
+        <td>${m.maxPlayers}인${tag} · ${escapeHtml(gName)}</td>
         <td><strong>${escapeHtml(m.winnerName || '무승부')}</strong></td>
         <td>${escapeHtml(m.reason || '-')}</td>
       `;

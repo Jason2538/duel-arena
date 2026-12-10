@@ -412,7 +412,41 @@ export function runGasSimTests() {
     passed++;
   }
 
-  // 21. 관리자 시즌 랭킹 전체 초기화 & 관리자 잠금(로그아웃)
+  // 21. 관리자 회원 직접 생성, 일괄 방 종료, DB 백업, 비밀번호 변경, AI 학습 전적 및 인원별 랭킹 필터
+  {
+    const cu = callPost({ action: 'admin_create_user', adminToken, username: 'created9', password: 'pw1234', nickname: '생성유저', rating: 1200 });
+    assert.equal(cu.ok, true);
+    assert.equal(cu.user.rating, 1200);
+
+    const exp = callPost({ action: 'admin_export_db', adminToken });
+    assert.equal(exp.ok, true);
+    assert.equal(exp.users.length, 3);
+
+    // AI 학습 대전 기록 -> 3인 랭킹 필터 정확히 반영 확인
+    const aiRes = callPost({ action: 'record_ai_match', token: user1Token, gameId: 'sumo-3p', maxPlayers: 3, won: true, reason: 'AI 학습' });
+    assert.equal(aiRes.ok, true);
+    assert.equal(aiRes.user.byPlayers['3'].wins, 1);
+
+    const rk3 = callPost({ action: 'get_rankings', filter: '3', sortBy: 'rating', token: user1Token });
+    assert.equal(rk3.ok, true);
+    assert.equal(rk3.rankings[0].id, user1Id);
+    assert.equal(rk3.rankings[0].filterWins, 1);
+    assert.equal(rk3.rankings[0].filterWinRate, 100);
+
+    const closeAll = callPost({ action: 'admin_close_all_rooms', adminToken });
+    assert.equal(closeAll.ok, true);
+
+    const chPw = callPost({ action: 'admin_change_password', adminToken, newPassword: 'newpw99' });
+    assert.equal(chPw.ok, true);
+    const oldFail = callPost({ action: 'admin_auth', password: '113050' });
+    assert.equal(oldFail.ok, false);
+    const newOk = callPost({ action: 'admin_auth', password: 'newpw99' });
+    assert.equal(newOk.ok, true);
+    adminToken = newOk.adminToken;
+    passed++;
+  }
+
+  // 22. 관리자 시즌 랭킹 전체 초기화 & 관리자 잠금(로그아웃)
   {
     const rst = callPost({ action: 'admin_reset_rankings', adminToken });
     assert.equal(rst.ok, true);

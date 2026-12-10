@@ -1,20 +1,26 @@
 /**
- * Web Audio API 프로시저럴 사운드 엔진 (외부 오디오 파일 없이 깔끔한 효과음 제공)
+ * Web Audio API 프로시저럴 사운드 엔진 (볼륨 조절 + 음소거 지원)
  */
 
 const MUTE_KEY = 'duel_arena_muted';
+const VOL_KEY = 'duel_arena_volume';
 
 class SoundManager {
   constructor() {
     this.ctx = null;
     this.muted = false;
+    this.volume = 0.8;
     try {
       this.muted = localStorage.getItem(MUTE_KEY) === '1';
+      const v = Number(localStorage.getItem(VOL_KEY));
+      if (!Number.isNaN(v) && v >= 0 && v <= 1 && localStorage.getItem(VOL_KEY) !== null) {
+        this.volume = v;
+      }
     } catch (_) {}
   }
 
   ensureCtx() {
-    if (this.muted || typeof window === 'undefined') return null;
+    if (this.muted || this.volume <= 0 || typeof window === 'undefined') return null;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return null;
     if (!this.ctx) {
@@ -34,18 +40,35 @@ class SoundManager {
     return this.muted;
   }
 
+  setMute(flag) {
+    this.muted = Boolean(flag);
+    try {
+      localStorage.setItem(MUTE_KEY, this.muted ? '1' : '0');
+    } catch (_) {}
+    return this.muted;
+  }
+
+  setVolume(val) {
+    this.volume = Math.max(0, Math.min(1, Number(val)));
+    try {
+      localStorage.setItem(VOL_KEY, String(this.volume));
+    } catch (_) {}
+    return this.volume;
+  }
+
   tone(freq, dur = 0.08, type = 'sine', vol = 0.12, slideTo = null) {
     const ctx = this.ensureCtx();
     if (!ctx) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
+    const effectiveVol = Math.max(0.001, vol * this.volume);
     osc.type = type;
     osc.frequency.setValueAtTime(freq, now);
     if (slideTo) {
       osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
     }
-    gain.gain.setValueAtTime(vol, now);
+    gain.gain.setValueAtTime(effectiveVol, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -54,7 +77,7 @@ class SoundManager {
   }
 
   play(name) {
-    if (this.muted) return;
+    if (this.muted || this.volume <= 0) return;
     switch (name) {
       case 'click':
         this.tone(540, 0.045, 'triangle', 0.08);

@@ -13,6 +13,7 @@ const DEFAULT_ADMIN_PASS = '113050';
 const DB_USERS_KEY = 'DUEL_LOCAL_DB_USERS';
 const DB_MATCHES_KEY = 'DUEL_LOCAL_DB_MATCHES';
 const DB_SYSTEM_KEY = 'DUEL_LOCAL_DB_SYSTEM';
+const ADM_PASS_KEY = 'DUEL_LOCAL_ADM_PASS';
 const GHOST_TIMEOUT_MS = 25000;
 const QM_STALE_MS = 30000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -117,10 +118,16 @@ export class LocalTransport {
     return {
       announcement: typeof sys.announcement === 'string' ? sys.announcement : '',
       allowSignup: typeof sys.allowSignup === 'boolean' ? sys.allowSignup : true,
+      allowGuestPlay: typeof sys.allowGuestPlay === 'boolean' ? sys.allowGuestPlay : true,
       maintenanceMode: typeof sys.maintenanceMode === 'boolean' ? sys.maintenanceMode : false,
       disabledGames: Array.isArray(sys.disabledGames) ? sys.disabledGames : [],
       featuredGames: Array.isArray(sys.featuredGames) ? sys.featuredGames : []
     };
+  }
+
+  _getAdminPass() {
+    const p = this._load(ADM_PASS_KEY);
+    return p ? String(p) : DEFAULT_ADMIN_PASS;
   }
 
   _saveSystem(sys) {
@@ -455,7 +462,7 @@ export class LocalTransport {
       }
 
       case 'admin_auth': {
-        if (String(body.password || '') !== DEFAULT_ADMIN_PASS) {
+        if (String(body.password || '') !== this._getAdminPass()) {
           return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 비밀번호가 올바르지 않습니다.' };
         }
         const adminToken = 'adm_' + now.toString(36) + '_' + Math.random().toString(36).slice(2);
@@ -491,6 +498,15 @@ export class LocalTransport {
         let myEntry = null;
         list.forEach((u, idx) => {
           u.rank = idx + 1;
+          if (filter === '2' || filter === '3' || filter === '4') {
+            const st = u.byPlayers?.[filter] || { wins: 0, games: 0 };
+            u.filterWins = st.wins || 0;
+            u.filterGames = st.games || 0;
+          } else {
+            u.filterWins = u.wins || 0;
+            u.filterGames = u.gamesPlayed || 0;
+          }
+          u.filterWinRate = u.filterGames > 0 ? Math.round((u.filterWins / u.filterGames) * 100) : 0;
           if (me && u.id === me.id) { myRank = idx + 1; myEntry = u; }
         });
         const mTbl = this._loadMatches();
@@ -604,6 +620,7 @@ export class LocalTransport {
         const patch = body.patch || {};
         if (typeof patch.announcement === 'string') sys.announcement = patch.announcement.slice(0, 200);
         if (typeof patch.allowSignup === 'boolean') sys.allowSignup = patch.allowSignup;
+        if (typeof patch.allowGuestPlay === 'boolean') sys.allowGuestPlay = patch.allowGuestPlay;
         if (typeof patch.maintenanceMode === 'boolean') sys.maintenanceMode = patch.maintenanceMode;
         if (Array.isArray(patch.disabledGames)) sys.disabledGames = patch.disabledGames;
         if (Array.isArray(patch.featuredGames)) sys.featuredGames = patch.featuredGames;
@@ -634,6 +651,122 @@ export class LocalTransport {
         this._saveUsers(tbl);
         this._saveMatches({ matches: [] });
         return { ok: true, serverTime: now };
+      }
+
+      case 'admin_create_user': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const username = String(body.username || '').trim().toLowerCase();
+        const password = String(body.password || '1234');
+        const nickname = sanitizeNickname(body.nickname || username, '회원');
+        const rating = Math.max(100, Number(body.rating || 1000));
+        if (!/^[a-z0-9_]{3,16}$/.test(username)) {
+          return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
+        }
+        if (password.length < 4) {
+          return { ok: false, error: 'INVALID_PASSWORD', message: '비밀번호는 4자 이상이어야 합니다.' };
+        }
+        const tbl = this._loadUsers();
+        if (tbl.users.some((u) => u.username === username)) {
+          return { ok: false, error: 'USERNAME_TAKEN', message: '이미 사용 중인 아이디입니다.' };
+        }
+        const salt = Math.random().toString(36).slice(2) + now.toString(36);
+        const user = {
+          id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+          username, nickname, salt,
+          passwordHash: hashPasswordLocal(salt, password),
+          role: 'user', banned: false, rating,
+          wins: 0, losses: 0, draws: 0, gamesPlayed: 0, streak: 0, bestStreak: 0,
+          byPlayers: { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } },
+          createdAt: now, lastLoginAt: now
+        };
+        tbl.users.push(user);
+        this._saveUsers(tbl);
+        return { ok: true, user: this._sanitizeUser(user), serverTime: now };
+      }
+
+      case 'admin_close_all_rooms': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const codes = this._load(ACTIVE_ROOMS_KEY) || [];
+        for (const c of codes) {
+          this._remove(PREFIX + c);
+          this._notify(c);
+        }
+        this._save(ACTIVE_ROOMS_KEY, []);
+        return { ok: true, closedCount: codes.length, serverTime: now };
+      }
+
+      case 'admin_change_password': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        const nextPw = String(body.newPassword || '').trim();
+        if (nextPw.length < 4) {
+          return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 4자 이상이어야 합니다.' };
+        }
+        this._save(ADM_PASS_KEY, nextPw);
+        return { ok: true, serverTime: now };
+      }
+
+      case 'admin_export_db': {
+        const auth = this._requireAdmin(body);
+        if (!auth.ok) return auth;
+        return {
+          ok: true,
+          exportedAt: now,
+          users: this._loadUsers().users.map((u) => this._sanitizeUser(u)),
+          matches: this._loadMatches().matches,
+          system: this._loadSystem(),
+          serverTime: now
+        };
+      }
+
+      case 'record_ai_match': {
+        const user = this._resolveUser(body.token);
+        const maxPlayers = Number(body.maxPlayers || 2);
+        const pKey = String(maxPlayers);
+        const gameId = String(body.gameId || 'omok');
+        const won = Boolean(body.won);
+        const draw = Boolean(body.draw);
+        const reason = String(body.reason || 'AI 학습 대전');
+        const mTbl = this._loadMatches();
+        mTbl.matches.unshift({
+          id: 'm_' + now.toString(36),
+          ts: now,
+          code: 'AI-MODE',
+          maxPlayers,
+          gameId,
+          winnerSlot: won ? 'host' : (draw ? null : 'guest'),
+          winnerName: won ? (user ? user.nickname : '플레이어') : (draw ? null : 'AI 코치'),
+          reason,
+          participants: []
+        });
+        if (mTbl.matches.length > 500) mTbl.matches = mTbl.matches.slice(0, 500);
+        this._saveMatches(mTbl);
+        if (!user) return { ok: true, user: null, serverTime: now };
+        const tbl = this._loadUsers();
+        const target = tbl.users.find((u) => u.id === user.id);
+        if (target) {
+          target.gamesPlayed = (target.gamesPlayed || 0) + 1;
+          target.byPlayers = target.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
+          target.byPlayers[pKey] = target.byPlayers[pKey] || { wins: 0, games: 0 };
+          target.byPlayers[pKey].games += 1;
+          if (draw) {
+            target.draws = (target.draws || 0) + 1;
+          } else if (won) {
+            target.wins = (target.wins || 0) + 1;
+            target.byPlayers[pKey].wins += 1;
+            target.rating = (target.rating || 1000) + 10;
+            target.streak = (target.streak || 0) + 1;
+            if (target.streak > (target.bestStreak || 0)) target.bestStreak = target.streak;
+          } else {
+            target.losses = (target.losses || 0) + 1;
+            target.rating = Math.max(100, (target.rating || 1000) - 5);
+            target.streak = 0;
+          }
+          this._saveUsers(tbl);
+        }
+        return { ok: true, user: this._sanitizeUser(target), serverTime: now };
       }
 
       // ----- Rooms -----
@@ -851,6 +984,9 @@ export class LocalTransport {
           this._appendEvent(room, 'guest', 'player_joined', { slot: 'guest', nickname });
           this._saveRoom(room);
           this._save(QM_MATCH_PREFIX + partner.clientId, { code: room.code, slot: 'host', ts: now });
+          if (this.channel) {
+            try { this.channel.postMessage({ type: 'qm_changed' }); } catch (_) {}
+          }
           return { ok: true, matched: true, slot: 'guest', room: this._sanitizeRoom(room), serverTime: now };
         }
         queue.push({ clientId, userId, nickname, ts: now });

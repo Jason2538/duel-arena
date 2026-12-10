@@ -1,5 +1,6 @@
 /**
- * 관리자 페이지 컨트롤러 (대시보드, 회원 관리, 방 관리, 3,000종 게임 관리, 시스템·공지)
+ * 관리자 통합 대시보드 컨트롤러 (회원 생성/수정/정지/삭제, 모든 방 종료, 3,000종 게임 관리,
+ * 공지·비회원허용·점검모드·비밀번호 변경·DB JSON 내보내기·시즌 랭킹 초기화)
  */
 
 import { GAME_CATALOG } from '../games/catalog.js';
@@ -30,7 +31,11 @@ export class AdminController {
     this.gamePageLabel = qs('#admin-game-page-label');
     this.announceInput = qs('#admin-announcement-input');
     this.signupCheck = qs('#admin-allow-signup');
+    this.guestCheck = qs('#admin-allow-guest');
     this.maintCheck = qs('#admin-maintenance-mode');
+
+    this.editUserModal = qs('#admin-edit-user-modal');
+    this.editUserForm = qs('#admin-edit-user-form');
 
     this._bindEvents();
   }
@@ -77,7 +82,56 @@ export class AdminController {
       if (cb) cb();
     });
 
+    // Create User
+    qs('#admin-create-user-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await this.network.adminCreateUser({
+        username: qs('#admin-new-username')?.value || '',
+        password: qs('#admin-new-password')?.value || '',
+        nickname: qs('#admin-new-nickname')?.value || '',
+        rating: Number(qs('#admin-new-rating')?.value || 1000)
+      });
+      if (res.ok) {
+        sound.play('score');
+        showToast(`회원 ${res.user.nickname} 계정이 생성되었습니다.`, 'success');
+        e.target.reset();
+        this.loadUsers();
+        this.refreshOverview();
+      } else {
+        showToast(res.message || '회원 생성 실패', 'error');
+      }
+    });
+
+    // Edit User Modal
+    qs('#btn-close-edit-user')?.addEventListener('click', () => this.editUserModal?.classList.add('hidden'));
+    this.editUserForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const userId = qs('#edit-user-id')?.value || '';
+      const res = await this.network.adminUpdateUser(userId, {
+        nickname: qs('#edit-user-nickname')?.value || '',
+        rating: Number(qs('#edit-user-rating')?.value || 1000),
+        wins: Number(qs('#edit-user-wins')?.value || 0),
+        losses: Number(qs('#edit-user-losses')?.value || 0),
+        role: qs('#edit-user-role')?.value || 'user'
+      });
+      if (res.ok) {
+        this.editUserModal?.classList.add('hidden');
+        showToast('회원 정보가 수정되었습니다.', 'success');
+        this.loadUsers();
+      } else {
+        showToast(res.message || '수정 실패', 'error');
+      }
+    });
+
     this.userSearchEl?.addEventListener('input', () => this.loadUsers());
+
+    qs('#btn-admin-close-all-rooms')?.addEventListener('click', async () => {
+      const res = await this.network.adminCloseAllRooms();
+      if (res.ok) {
+        showToast(`활성 방 ${res.closedCount || 0}개를 모두 종료했습니다.`);
+        this.refreshOverview();
+      }
+    });
 
     this.gameSearchEl?.addEventListener('input', () => {
       this.gameQuery = this.gameSearchEl.value.trim().toLowerCase();
@@ -93,11 +147,21 @@ export class AdminController {
       this.renderGames();
     });
 
+    qs('#btn-admin-enable-all-games')?.addEventListener('click', async () => {
+      const res = await this.network.adminUpdateSystem({ disabledGames: [] });
+      if (res.ok) {
+        showToast('모든 비활성 게임을 다시 활성화했습니다.', 'success');
+        this.renderGames();
+        if (this.onSystemUpdated) this.onSystemUpdated();
+      }
+    });
+
     qs('#btn-admin-save-system')?.addEventListener('click', async () => {
       sound.play('click');
       const res = await this.network.adminUpdateSystem({
         announcement: this.announceInput?.value || '',
         allowSignup: Boolean(this.signupCheck?.checked),
+        allowGuestPlay: Boolean(this.guestCheck?.checked),
         maintenanceMode: Boolean(this.maintCheck?.checked)
       });
       if (res.ok) {
@@ -108,6 +172,22 @@ export class AdminController {
       }
     });
 
+    qs('#btn-admin-export-db')?.addEventListener('click', async () => {
+      const res = await this.network.adminExportDb();
+      if (!res.ok) {
+        showToast(res.message || '내보내기 실패', 'error');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `duel-arena-db-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('데이터베이스 JSON 백업이 다운로드되었습니다.', 'success');
+    });
+
     qs('#btn-admin-reset-rankings')?.addEventListener('click', async () => {
       const res = await this.network.adminResetRankings();
       if (res.ok) {
@@ -115,6 +195,18 @@ export class AdminController {
         this.refreshAll();
       } else {
         showToast(res.message || '초기화 실패', 'error');
+      }
+    });
+
+    qs('#admin-change-pw-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inp = qs('#admin-new-admin-pw');
+      const res = await this.network.adminChangePassword(inp?.value || '');
+      if (res.ok) {
+        if (inp) inp.value = '';
+        showToast('관리자 비밀번호가 변경되었습니다.', 'success');
+      } else {
+        showToast(res.message || '비밀번호 변경 실패', 'error');
       }
     });
   }
@@ -170,6 +262,7 @@ export class AdminController {
     if (res.system) {
       if (this.announceInput) this.announceInput.value = res.system.announcement || '';
       if (this.signupCheck) this.signupCheck.checked = res.system.allowSignup !== false;
+      if (this.guestCheck) this.guestCheck.checked = res.system.allowGuestPlay !== false;
       if (this.maintCheck) this.maintCheck.checked = Boolean(res.system.maintenanceMode);
     }
 
@@ -206,7 +299,7 @@ export class AdminController {
     this.usersBodyEl.innerHTML = '';
     const users = res.users || [];
     if (users.length === 0) {
-      this.usersBodyEl.innerHTML = '<tr><td colspan="6">일치하는 회원이 없습니다.</td></tr>';
+      this.usersBodyEl.innerHTML = '<tr><td colspan="5">일치하는 회원이 없습니다.</td></tr>';
       return;
     }
     users.forEach((u) => {
@@ -218,15 +311,20 @@ export class AdminController {
         <td>${u.rating}점 (${u.wins}승 ${u.losses}패)</td>
         <td>${u.banned ? '정지됨' : '정상'}</td>
         <td class="inline-actions">
-          <button type="button" class="mini-btn" data-act="role">${u.role === 'admin' ? '일반으로' : '관리자로'}</button>
+          <button type="button" class="mini-btn" data-act="edit">정보 수정</button>
           <button type="button" class="mini-btn" data-act="ban">${u.banned ? '정지 해제' : '계정 정지'}</button>
           <button type="button" class="mini-btn" data-act="reset">전적 초기화</button>
           ${isSelf ? '' : '<button type="button" class="mini-btn danger" data-act="delete">삭제</button>'}
         </td>
       `;
-      tr.querySelector('[data-act="role"]')?.addEventListener('click', async () => {
-        await this.network.adminUpdateUser(u.id, { role: u.role === 'admin' ? 'user' : 'admin' });
-        this.loadUsers();
+      tr.querySelector('[data-act="edit"]')?.addEventListener('click', () => {
+        if (qs('#edit-user-id')) qs('#edit-user-id').value = u.id;
+        if (qs('#edit-user-nickname')) qs('#edit-user-nickname').value = u.nickname;
+        if (qs('#edit-user-rating')) qs('#edit-user-rating').value = String(u.rating || 1000);
+        if (qs('#edit-user-wins')) qs('#edit-user-wins').value = String(u.wins || 0);
+        if (qs('#edit-user-losses')) qs('#edit-user-losses').value = String(u.losses || 0);
+        if (qs('#edit-user-role')) qs('#edit-user-role').value = u.role || 'user';
+        this.editUserModal?.classList.remove('hidden');
       });
       tr.querySelector('[data-act="ban"]')?.addEventListener('click', async () => {
         await this.network.adminUpdateUser(u.id, { banned: !u.banned });

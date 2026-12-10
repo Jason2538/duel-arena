@@ -108,6 +108,16 @@ function doPost(e) {
         return jsonOut(withLock(function () { return handleAdminUpdateSystem(body); }));
       case 'admin_reset_rankings':
         return jsonOut(withLock(function () { return handleAdminResetRankings(body); }));
+      case 'admin_create_user':
+        return jsonOut(withLock(function () { return handleAdminCreateUser(body); }));
+      case 'admin_close_all_rooms':
+        return jsonOut(withLock(function () { return handleAdminCloseAllRooms(body); }));
+      case 'admin_change_password':
+        return jsonOut(withLock(function () { return handleAdminChangePassword(body); }));
+      case 'admin_export_db':
+        return jsonOut(handleAdminExportDb(body));
+      case 'record_ai_match':
+        return jsonOut(withLock(function () { return handleRecordAiMatch(body); }));
       default:
         return jsonOut({ ok: false, error: 'UNKNOWN_ACTION', message: '지원하지 않는 요청입니다: ' + action });
     }
@@ -200,6 +210,7 @@ function getDefaultSystem() {
   return {
     announcement: '',
     allowSignup: true,
+    allowGuestPlay: true,
     maintenanceMode: false,
     disabledGames: [],
     featuredGames: []
@@ -211,6 +222,7 @@ function loadSystem() {
   if (!Array.isArray(sys.disabledGames)) sys.disabledGames = [];
   if (!Array.isArray(sys.featuredGames)) sys.featuredGames = [];
   if (typeof sys.allowSignup !== 'boolean') sys.allowSignup = true;
+  if (typeof sys.allowGuestPlay !== 'boolean') sys.allowGuestPlay = true;
   if (typeof sys.maintenanceMode !== 'boolean') sys.maintenanceMode = false;
   if (typeof sys.announcement !== 'string') sys.announcement = '';
   return sys;
@@ -587,10 +599,20 @@ function handleGetRankings(body) {
   var myRank = null;
   var myEntry = null;
   for (var r = 0; r < activeUsers.length; r++) {
-    activeUsers[r].rank = r + 1;
-    if (me && activeUsers[r].id === me.id) {
+    var entry = activeUsers[r];
+    entry.rank = r + 1;
+    if (filter === '2' || filter === '3' || filter === '4') {
+      var stat = (entry.byPlayers && entry.byPlayers[filter]) ? entry.byPlayers[filter] : { wins: 0, games: 0 };
+      entry.filterWins = stat.wins || 0;
+      entry.filterGames = stat.games || 0;
+    } else {
+      entry.filterWins = entry.wins || 0;
+      entry.filterGames = entry.gamesPlayed || 0;
+    }
+    entry.filterWinRate = entry.filterGames > 0 ? Math.round((entry.filterWins / entry.filterGames) * 100) : 0;
+    if (me && entry.id === me.id) {
       myRank = r + 1;
-      myEntry = activeUsers[r];
+      myEntry = entry;
     }
   }
 
@@ -749,6 +771,7 @@ function handleAdminUpdateSystem(body) {
 
   if (typeof patch.announcement === 'string') sys.announcement = patch.announcement.slice(0, 200);
   if (typeof patch.allowSignup === 'boolean') sys.allowSignup = patch.allowSignup;
+  if (typeof patch.allowGuestPlay === 'boolean') sys.allowGuestPlay = patch.allowGuestPlay;
   if (typeof patch.maintenanceMode === 'boolean') sys.maintenanceMode = patch.maintenanceMode;
   if (Array.isArray(patch.disabledGames)) sys.disabledGames = patch.disabledGames;
   if (Array.isArray(patch.featuredGames)) sys.featuredGames = patch.featuredGames;
@@ -788,6 +811,145 @@ function handleAdminResetRankings(body) {
   saveTable('users', tbl);
   saveTable('matches', { matches: [] });
   return { ok: true, serverTime: Date.now() };
+}
+
+function handleAdminCreateUser(body) {
+  var auth = requireAdmin(body);
+  if (!auth.ok) return auth;
+  var username = String(body.username || '').trim().toLowerCase();
+  var password = String(body.password || '1234');
+  var nickname = sanitizeNickname(body.nickname || username, '회원');
+  var rating = Math.max(100, Number(body.rating || 1000));
+  if (!/^[a-z0-9_]{3,16}$/.test(username)) {
+    return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
+  }
+  if (password.length < 4) {
+    return { ok: false, error: 'INVALID_PASSWORD', message: '비밀번호는 4자 이상이어야 합니다.' };
+  }
+  var tbl = loadUsers();
+  for (var i = 0; i < tbl.users.length; i++) {
+    if (tbl.users[i].username === username) {
+      return { ok: false, error: 'USERNAME_TAKEN', message: '이미 사용 중인 아이디입니다.' };
+    }
+  }
+  var now = Date.now();
+  var salt = Math.random().toString(36).slice(2) + now.toString(36);
+  var user = {
+    id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+    username: username,
+    nickname: nickname,
+    salt: salt,
+    passwordHash: hashPassword(salt, password),
+    role: 'user',
+    banned: false,
+    rating: rating,
+    wins: 0,
+    losses: 0,
+    draws: 0,
+    gamesPlayed: 0,
+    streak: 0,
+    bestStreak: 0,
+    byPlayers: { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } },
+    createdAt: now,
+    lastLoginAt: now
+  };
+  tbl.users.push(user);
+  saveTable('users', tbl);
+  return { ok: true, user: sanitizeUserForClient(user), serverTime: now };
+}
+
+function handleAdminCloseAllRooms(body) {
+  var auth = requireAdmin(body);
+  if (!auth.ok) return auth;
+  var codes = loadJson(ACTIVE_ROOMS_KEY) || [];
+  for (var i = 0; i < codes.length; i++) {
+    deleteJson(ROOM_PREFIX + codes[i]);
+  }
+  saveJson(ACTIVE_ROOMS_KEY, []);
+  return { ok: true, closedCount: codes.length, serverTime: Date.now() };
+}
+
+function handleAdminChangePassword(body) {
+  var auth = requireAdmin(body);
+  if (!auth.ok) return auth;
+  var nextPw = String(body.newPassword || '').trim();
+  if (nextPw.length < 4) {
+    return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 4자 이상이어야 합니다.' };
+  }
+  try {
+    PropertiesService.getScriptProperties().setProperty('ADMIN_PASSWORD', nextPw);
+  } catch (e) {}
+  return { ok: true, serverTime: Date.now() };
+}
+
+function handleAdminExportDb(body) {
+  var auth = requireAdmin(body);
+  if (!auth.ok) return auth;
+  return {
+    ok: true,
+    exportedAt: Date.now(),
+    users: loadUsers().users.map(sanitizeUserForClient),
+    matches: loadMatches().matches,
+    system: loadSystem(),
+    serverTime: Date.now()
+  };
+}
+
+function handleRecordAiMatch(body) {
+  var user = resolveSessionUser(body.token);
+  var now = Date.now();
+  var maxPlayers = Number(body.maxPlayers || 2);
+  var pKey = String(maxPlayers);
+  var gameId = String(body.gameId || 'omok');
+  var won = Boolean(body.won);
+  var draw = Boolean(body.draw);
+  var reason = String(body.reason || 'AI 학습 대전');
+
+  var mTbl = loadMatches();
+  mTbl.matches.unshift({
+    id: 'm_' + now.toString(36),
+    ts: now,
+    code: 'AI-MODE',
+    maxPlayers: maxPlayers,
+    gameId: gameId,
+    winnerSlot: won ? 'host' : (draw ? null : 'guest'),
+    winnerName: won ? (user ? user.nickname : '플레이어') : (draw ? null : 'AI 코치'),
+    reason: reason,
+    participants: []
+  });
+  if (mTbl.matches.length > 500) mTbl.matches = mTbl.matches.slice(0, 500);
+  saveTable('matches', mTbl);
+
+  if (!user) {
+    return { ok: true, user: null, serverTime: now };
+  }
+
+  var tbl = loadUsers();
+  var target = null;
+  for (var i = 0; i < tbl.users.length; i++) {
+    if (tbl.users[i].id === user.id) { target = tbl.users[i]; break; }
+  }
+  if (target) {
+    target.gamesPlayed = (target.gamesPlayed || 0) + 1;
+    target.byPlayers = target.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
+    target.byPlayers[pKey] = target.byPlayers[pKey] || { wins: 0, games: 0 };
+    target.byPlayers[pKey].games += 1;
+    if (draw) {
+      target.draws = (target.draws || 0) + 1;
+    } else if (won) {
+      target.wins = (target.wins || 0) + 1;
+      target.byPlayers[pKey].wins += 1;
+      target.rating = (target.rating || 1000) + 10;
+      target.streak = (target.streak || 0) + 1;
+      if (target.streak > (target.bestStreak || 0)) target.bestStreak = target.streak;
+    } else {
+      target.losses = (target.losses || 0) + 1;
+      target.rating = Math.max(100, (target.rating || 1000) - 5);
+      target.streak = 0;
+    }
+    saveTable('users', tbl);
+  }
+  return { ok: true, user: sanitizeUserForClient(target), serverTime: now };
 }
 
 // ============================================================================

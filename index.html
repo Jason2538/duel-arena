@@ -55,6 +55,10 @@
           <span id="theme-icon">🌙</span>
           <span class="btn-label" id="theme-label">월광 테마</span>
         </button>
+        <button type="button" class="icon-btn" id="btn-open-settings" title="환경 설정">
+          <span>⚙️</span>
+          <span class="btn-label">설정</span>
+        </button>
         <button type="button" class="icon-btn" id="btn-sound-toggle" title="사운드 켜기/끄기">
           <span id="sound-icon">🔊</span>
           <span class="btn-label" id="sound-label">사운드</span>
@@ -90,6 +94,7 @@
             <div class="join-row">
               <input type="text" class="input code-input" id="input-room-code" maxlength="5" placeholder="5자리 방 코드">
               <button type="button" class="btn btn-primary" id="btn-join-room">방 입장</button>
+              <button type="button" class="btn btn-secondary" id="btn-ai-practice">🤖 AI 학습 대전</button>
             </div>
           </div>
         </div>
@@ -178,7 +183,10 @@
             <h2 class="section-heading">실시간 아레나 랭킹</h2>
             <p class="hud-sub" id="ranking-my-card">순위를 불러오는 중...</p>
           </div>
-          <button type="button" class="btn btn-secondary" id="btn-refresh-rankings">새로고침</button>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span class="hud-sub" id="ranking-updated-at"></span>
+            <button type="button" class="btn btn-secondary" id="btn-refresh-rankings">새로고침</button>
+          </div>
         </div>
 
         <div class="toolbar-row-bottom">
@@ -262,6 +270,13 @@
 
         <!-- Admin Tab 2: Users -->
         <div data-admin-panel="users" class="hidden">
+          <form class="admin-form-grid" id="admin-create-user-form">
+            <input type="text" class="input" id="admin-new-username" maxlength="16" placeholder="새 회원 아이디" required>
+            <input type="password" class="input" id="admin-new-password" minlength="4" placeholder="비밀번호 (4자+)" required>
+            <input type="text" class="input" id="admin-new-nickname" maxlength="16" placeholder="닉네임">
+            <input type="number" class="input" id="admin-new-rating" value="1000" min="100" placeholder="초기 레이팅">
+            <button type="submit" class="btn btn-primary">회원 직접 생성</button>
+          </form>
           <div style="margin-bottom:12px; max-width:320px;">
             <input type="search" class="input" id="admin-user-search" placeholder="아이디 또는 닉네임 검색">
           </div>
@@ -283,6 +298,10 @@
 
         <!-- Admin Tab 3: Rooms -->
         <div data-admin-panel="rooms" class="hidden">
+          <div class="panel-header-row">
+            <span class="hud-sub">현재 진행 중이거나 대기 중인 모든 방을 실시간으로 제어합니다.</span>
+            <button type="button" class="btn btn-secondary" id="btn-admin-close-all-rooms">모든 방 일괄 종료</button>
+          </div>
           <div class="data-table-wrap">
             <table class="data-table">
               <thead>
@@ -304,6 +323,7 @@
           <div class="panel-header-row">
             <input type="search" class="input" id="admin-game-search" placeholder="게임 이름 또는 ID 검색" style="max-width:320px;">
             <div class="pagination-controls">
+              <button type="button" class="btn btn-secondary" id="btn-admin-enable-all-games">비활성 일괄 해제</button>
               <span class="hud-sub" id="admin-game-page-label">1 / 1</span>
               <button type="button" class="btn btn-secondary" id="btn-admin-game-prev">이전</button>
               <button type="button" class="btn btn-secondary" id="btn-admin-game-next">다음</button>
@@ -339,6 +359,13 @@
           </div>
           <div class="switch-row">
             <div>
+              <strong>비회원 플레이 허용</strong>
+              <div class="hud-sub">비활성화하면 로그인한 회원만 방 생성·입장·AI 대전을 이용할 수 있습니다.</div>
+            </div>
+            <input type="checkbox" id="admin-allow-guest" checked>
+          </div>
+          <div class="switch-row">
+            <div>
               <strong>점검 모드 (Maintenance Mode)</strong>
               <div class="hud-sub">활성화 시 일반 회원의 방 생성·입장이 제한됩니다.</div>
             </div>
@@ -346,8 +373,13 @@
           </div>
           <div style="display:flex; gap:10px; margin-top:18px; flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" id="btn-admin-save-system">시스템 설정 저장</button>
+            <button type="button" class="btn btn-secondary" id="btn-admin-export-db">DB 백업 다운로드 (JSON)</button>
             <button type="button" class="btn btn-secondary" id="btn-admin-reset-rankings">시즌 랭킹 전체 초기화</button>
           </div>
+          <form class="chat-form" id="admin-change-pw-form" style="margin-top:18px; max-width:420px;">
+            <input type="password" class="input" id="admin-new-admin-pw" minlength="4" placeholder="새 관리자 비밀번호 (4자 이상)" required>
+            <button type="submit" class="btn btn-secondary">관리자 비밀번호 변경</button>
+          </form>
         </div>
       </div>
     </section>
@@ -452,6 +484,7 @@
         <div class="game-stage-wrap">
           <div class="stage-banner" id="game-stage-banner">준비 중...</div>
           <div class="game-stage" id="game-stage"></div>
+          <div class="learning-guide hidden" id="learning-guide-box"></div>
 
           <div class="countdown-overlay hidden" id="countdown-overlay">
             <div class="countdown-num" id="countdown-num">3</div>
@@ -544,8 +577,114 @@
   <div class="modal-backdrop hidden" id="qm-modal" role="dialog" aria-modal="true">
     <div class="modal-card" style="max-width:420px; text-align:center;">
       <h3>1:1 빠른 매칭 탐색 중</h3>
-      <p class="hud-sub" style="margin:12px 0 20px;">상대 플레이어를 찾고 있습니다. 잠시만 기다려 주세요.</p>
-      <button type="button" class="btn btn-secondary" id="btn-cancel-qm">취소</button>
+      <p class="hud-sub" id="qm-timer-text" style="margin:12px 0 18px;">다른 플레이어를 찾는 중입니다...</p>
+      <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="btn-qm-ai-now">🤖 AI와 바로 대결</button>
+        <button type="button" class="btn btn-secondary" id="btn-cancel-qm">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:500px;">
+      <div class="modal-header">
+        <h3>⚙️ 환경 설정</h3>
+        <button type="button" class="btn btn-ghost" id="btn-close-settings">닫기</button>
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>화면 테마</strong>
+          <div class="hud-sub">애플 스튜디오 또는 리제로 월광 테마 선택</div>
+        </div>
+        <select class="input" id="setting-theme" style="width:170px;">
+          <option value="apple">애플 스튜디오</option>
+          <option value="rezero">리제로 월광</option>
+        </select>
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>효과음 음소거</strong>
+          <div class="hud-sub">모든 클릭·착수·승패 사운드 끄기</div>
+        </div>
+        <input type="checkbox" id="setting-sound-mute">
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>효과음 볼륨 (<span id="setting-volume-label">80%</span>)</strong>
+          <div class="hud-sub">프로시저럴 사운드 크기 조절</div>
+        </div>
+        <input type="range" class="range-input" id="setting-sound-volume" min="0" max="100" value="80">
+      </div>
+      <div class="switch-row">
+        <div>
+          <strong>모션 애니메이션 최소화</strong>
+          <div class="hud-sub">전환 효과와 카드 모션을 줄입니다</div>
+        </div>
+        <input type="checkbox" id="setting-reduced-motion">
+      </div>
+      <div class="setting-group" style="margin-top:14px;">
+        <label class="setting-label" for="setting-nickname">기본 닉네임</label>
+        <div class="chat-form">
+          <input type="text" class="input" id="setting-nickname" maxlength="16" placeholder="게임에 표시될 기본 닉네임">
+          <button type="button" class="btn btn-primary" id="btn-save-setting-nick">저장</button>
+        </div>
+      </div>
+      <div style="margin-top:14px; display:flex; justify-content:flex-end;">
+        <button type="button" class="btn btn-ghost" id="btn-reset-local-settings">로컬 설정 초기화</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI Learning Practice Modal -->
+  <div class="modal-backdrop hidden" id="ai-modal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🤖 AI 학습 대전 선택</h3>
+        <button type="button" class="btn btn-ghost" id="btn-close-ai">닫기</button>
+      </div>
+      <div class="toolbar-row-bottom" style="margin-bottom:12px;">
+        <div class="segmented">
+          <button type="button" class="seg-btn active" data-ai-players="2">2인</button>
+          <button type="button" class="seg-btn" data-ai-players="3">3인</button>
+          <button type="button" class="seg-btn" data-ai-players="4">4인</button>
+        </div>
+        <div class="cat-tabs">
+          <button type="button" class="cat-btn" data-ai-diff="easy">입문 AI</button>
+          <button type="button" class="cat-btn active" data-ai-diff="normal">보통 AI</button>
+          <button type="button" class="cat-btn" data-ai-diff="hard">고수 AI</button>
+        </div>
+      </div>
+      <input type="search" class="input" id="ai-game-search" placeholder="연습할 게임 검색 (3,000종 지원)">
+      <div class="picker-list" id="ai-game-list"></div>
+    </div>
+  </div>
+
+  <!-- Admin Edit User Modal -->
+  <div class="modal-backdrop hidden" id="admin-edit-user-modal" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header">
+        <h3>회원 정보·점수 수정</h3>
+        <button type="button" class="btn btn-ghost" id="btn-close-edit-user">닫기</button>
+      </div>
+      <form class="auth-form" id="admin-edit-user-form">
+        <input type="hidden" id="edit-user-id">
+        <label class="setting-label">닉네임</label>
+        <input type="text" class="input" id="edit-user-nickname" maxlength="16" required>
+        <label class="setting-label">레이팅</label>
+        <input type="number" class="input" id="edit-user-rating" min="0" required>
+        <label class="setting-label">승 / 패</label>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+          <input type="number" class="input" id="edit-user-wins" min="0" required>
+          <input type="number" class="input" id="edit-user-losses" min="0" required>
+        </div>
+        <label class="setting-label">권한</label>
+        <select class="input" id="edit-user-role">
+          <option value="user">일반 회원</option>
+          <option value="admin">관리자</option>
+        </select>
+        <button type="submit" class="btn btn-primary" style="margin-top:6px;">수정 저장</button>
+      </form>
     </div>
   </div>
 

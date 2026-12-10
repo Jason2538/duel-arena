@@ -1,10 +1,12 @@
 /**
  * DUEL ARENA 메인 부트스트랩
- * - 회원 인증/로그인 게이트, 랭킹, 관리자 대시보드, 3,000종 카탈로그, 대기실, 게임 셸 통합
+ * - 비회원 즉시 플레이, 회원 인증, 실시간 랭킹, 비밀번호(113050) 보호 관리자 대시보드,
+ *   환경 설정 모달, AI 학습 대전, 3,000종 카탈로그 통합
  */
 
 import { NetworkManager } from './net/network-manager.js';
 import { AuthController } from './ui/auth.js';
+import { SettingsController } from './ui/settings.js';
 import { LobbyController } from './ui/lobby.js';
 import { RankingController } from './ui/ranking.js';
 import { AdminController } from './ui/admin.js';
@@ -58,12 +60,37 @@ async function boot() {
   const pingTextEl = qs('#ping-text');
   if (pingTextEl) pingTextEl.textContent = network.getPingText();
 
+  const gameShell = new GameShellController({
+    network,
+    onBackToRoom: () => {
+      switchView('#view-room');
+      if (network.room) roomCtrl.renderRoom(network.room);
+    },
+    onExitAi: () => {
+      switchView('#view-lobby');
+      qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'lobby'));
+    }
+  });
+
+  const authCtrl = new AuthController({
+    network,
+    onAuthChanged: () => {
+      renderAnnouncement(network.systemConfig);
+      lobbyCtrl.renderCatalog();
+    }
+  });
+
   const lobbyCtrl = new LobbyController({
     network,
     onEnteredRoom: () => {
       switchView('#view-room');
       roomCtrl.renderRoom(network.room);
-    }
+    },
+    onStartAiPractice: ({ gameId, difficulty }) => {
+      switchView('#view-game');
+      gameShell.startAiPractice({ gameId, difficulty });
+    },
+    onRequireAuth: () => authCtrl.openAuthOverlay('login')
   });
 
   const rankingCtrl = new RankingController({ network });
@@ -80,12 +107,9 @@ async function boot() {
     }
   });
 
-  const gameShell = new GameShellController({
+  const settingsCtrl = new SettingsController({
     network,
-    onBackToRoom: () => {
-      switchView('#view-room');
-      if (network.room) roomCtrl.renderRoom(network.room);
-    }
+    onSoundChanged: () => updateSoundButton()
   });
 
   const roomCtrl = new RoomController({
@@ -101,14 +125,6 @@ async function boot() {
     }
   });
 
-  const authCtrl = new AuthController({
-    network,
-    onAuthChanged: () => {
-      renderAnnouncement(network.systemConfig);
-      lobbyCtrl.renderCatalog();
-    }
-  });
-
   network.addEventListener('system', (e) => {
     renderAnnouncement(e.detail?.system);
     lobbyCtrl.renderCatalog();
@@ -116,6 +132,12 @@ async function boot() {
 
   network.addEventListener('auth', () => {
     authCtrl.syncUserUi();
+  });
+
+  network.addEventListener('match_recorded', () => {
+    if (!qs('#view-ranking')?.classList.contains('hidden')) {
+      rankingCtrl.refresh();
+    }
   });
 
   network.addEventListener('room', (e) => {
@@ -143,10 +165,11 @@ async function boot() {
     btn.addEventListener('click', () => {
       sound.play('click');
       const target = btn.dataset.nav;
-      if (network.room && (target === 'ranking' || target === 'admin' || target === 'lobby')) {
-        showToast('대기실이나 게임 중에는 먼저 나가기 버튼을 눌러 이동해 주세요.');
+      if (network.room || gameShell.aiSession) {
+        showToast('진행 중인 방이나 AI 대전을 먼저 나간 뒤 이동해 주세요.');
         return;
       }
+
       if (target === 'ranking') {
         qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
         switchView('#view-ranking');
@@ -169,11 +192,13 @@ async function boot() {
   qs('#btn-theme-toggle')?.addEventListener('click', () => {
     sound.play('click');
     toggleTheme();
+    settingsCtrl.syncInputs();
   });
 
   qs('#btn-sound-toggle')?.addEventListener('click', () => {
     sound.toggleMute();
     updateSoundButton();
+    settingsCtrl.syncInputs();
     if (!sound.muted) sound.play('click');
   });
 

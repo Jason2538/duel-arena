@@ -1,14 +1,17 @@
 /* 3-Zone Topbar, Hero, Showcase, 2-Row Catalog Toolbar, Uniform Cards, Unboxed Guide */
 
 .topbar {
-  position: sticky;
+  position: fixed;
   top: 0;
-  z-index: 50;
+  left: 0;
+  right: 0;
+  z-index: 60;
   height: var(--header-h);
   background: var(--bg-header);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   border-bottom: 1px solid var(--border-hairline);
+  box-shadow: 0 1px 12px rgba(0, 0, 0, 0.04);
 }
 
 .topbar-inner {
@@ -62,6 +65,12 @@
 .nav-link.active {
   color: var(--text-primary);
   background: var(--bg-subtle);
+}
+
+.nav-link.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
 }
 
 .topbar-actions {
@@ -596,6 +605,52 @@
 
 .podium-card.rank-1 {
   border-color: var(--el-4);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.12), transparent);
+}
+
+.podium-card.rank-2 {
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.podium-card.rank-3 {
+  border-color: rgba(217, 119, 6, 0.35);
+}
+
+/* AI Learning Guide Card */
+.learning-guide {
+  width: min(100%, 660px);
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-alt);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  font-size: 0.82rem;
+}
+
+.learning-guide-col strong {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.learning-guide-col span {
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.admin-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.range-input {
+  width: 150px;
+  accent-color: var(--accent);
 }
 
 .stats-grid {
@@ -699,9 +754,15 @@
 }
 
 @media (max-width: 640px) {
+  body {
+    padding-top: 90px;
+  }
   .topbar {
     height: auto;
     min-height: 56px;
+  }
+  .learning-guide {
+    grid-template-columns: 1fr;
   }
   .topbar-inner {
     padding: 8px 12px;

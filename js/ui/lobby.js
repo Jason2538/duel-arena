@@ -1,5 +1,7 @@
 /**
- * 로비 & 3,000종 게임 카탈로그 UI 컨트롤러 (페이지네이션 + 대표 121종 필터 + 점검/비활성 게임 가드)
+ * 로비 & 3,000종 게임 카탈로그 UI 컨트롤러
+ * - 빠른 매칭 6초 타임아웃 AI 자동 매칭 + 즉시 AI 대결 버튼
+ * - AI 학습 대전 선택 모달 지원
  */
 
 import { GAME_CATALOG } from '../games/catalog.js';
@@ -13,15 +15,24 @@ const CAT_LABELS = {
 };
 
 export class LobbyController {
-  constructor({ network, onEnteredRoom }) {
+  constructor({ network, onEnteredRoom, onStartAiPractice, onRequireAuth }) {
     this.network = network;
     this.onEnteredRoom = onEnteredRoom;
+    this.onStartAiPractice = onStartAiPractice;
+    this.onRequireAuth = onRequireAuth;
+
     this.filterPlayers = 2;
     this.filterCategory = 'all';
     this.searchQuery = '';
     this.coreOnly = false;
     this.page = 1;
     this.pageSize = 36;
+    this._qmTickTimer = null;
+    this._qmSec = 0;
+
+    this.aiPlayersFilter = 2;
+    this.aiDifficulty = 'normal';
+    this.aiSelectedGameId = 'omok';
 
     this.gridEl = qs('#games-grid');
     this.nickInput = qs('#input-nickname');
@@ -30,6 +41,11 @@ export class LobbyController {
     this.pageInfoEl = qs('#catalog-page-info');
     this.coreOnlyBtn = qs('#btn-toggle-core-only');
     this.qmModal = qs('#qm-modal');
+    this.qmTimerEl = qs('#qm-timer-text');
+
+    this.aiModal = qs('#ai-modal');
+    this.aiSearchInput = qs('#ai-game-search');
+    this.aiListEl = qs('#ai-game-list');
 
     if (this.nickInput && this.network.nickname) {
       this.nickInput.value = this.network.nickname;
@@ -58,29 +74,56 @@ export class LobbyController {
       }
     });
 
+    // Quick Match with live timer & 6s AI fallback
     qs('#btn-quick-match')?.addEventListener('click', () => {
       if (!this._checkPlayAllowed()) return;
       sound.play('click');
-      this.qmModal?.classList.remove('hidden');
-      this.network.startQuickMatch(
-        this.nickInput?.value || '',
-        () => {
-          this.qmModal?.classList.add('hidden');
-          sound.play('start');
-          this.onEnteredRoom();
-        },
-        (errMsg) => {
-          this.qmModal?.classList.add('hidden');
-          showToast(errMsg || '매칭에 실패했습니다.', 'error');
-        }
-      );
+      this._startQuickMatchFlow();
+    });
+
+    qs('#btn-qm-ai-now')?.addEventListener('click', () => {
+      this._stopQuickMatchFlow();
+      sound.play('start');
+      if (this.onStartAiPractice) {
+        this.onStartAiPractice({ gameId: 'omok', difficulty: 'normal' });
+      }
     });
 
     qs('#btn-cancel-qm')?.addEventListener('click', () => {
-      this.network.stopQuickMatch();
-      this.qmModal?.classList.add('hidden');
+      this._stopQuickMatchFlow();
     });
 
+    // AI Practice Modal
+    qs('#btn-ai-practice')?.addEventListener('click', () => {
+      if (!this._checkPlayAllowed()) return;
+      sound.play('click');
+      this.openAiModal();
+    });
+
+    qs('#btn-close-ai')?.addEventListener('click', () => {
+      this.aiModal?.classList.add('hidden');
+    });
+
+    qsa('[data-ai-players]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sound.play('click');
+        this.aiPlayersFilter = Number(btn.dataset.aiPlayers);
+        qsa('[data-ai-players]').forEach((b) => b.classList.toggle('active', b === btn));
+        this._renderAiGameList();
+      });
+    });
+
+    qsa('[data-ai-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sound.play('click');
+        this.aiDifficulty = btn.dataset.aiDiff;
+        qsa('[data-ai-diff]').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    this.aiSearchInput?.addEventListener('input', () => this._renderAiGameList());
+
+    // Catalog filters
     qsa('.seg-btn[data-players]').forEach((btn) => {
       btn.addEventListener('click', () => {
         sound.play('click');
@@ -130,10 +173,94 @@ export class LobbyController {
     });
   }
 
+  _startQuickMatchFlow() {
+    this._stopQuickMatchFlow();
+    this._qmSec = 0;
+    this.qmModal?.classList.remove('hidden');
+    if (this.qmTimerEl) this.qmTimerEl.textContent = '다른 플레이어를 찾는 중입니다... (0 / 6초)';
+
+    this._qmTickTimer = setInterval(() => {
+      this._qmSec++;
+      if (this.qmTimerEl) {
+        this.qmTimerEl.textContent = `다른 플레이어를 찾는 중입니다... (${this._qmSec} / 6초)`;
+      }
+      if (this._qmSec >= 6) {
+        this._stopQuickMatchFlow();
+        showToast('대기 중인 상대가 없어 AI 대전으로 바로 연결합니다!');
+        if (this.onStartAiPractice) {
+          const pool = ['omok', 'pong', 'air-hockey', 'connect4', 'reaction-2p'];
+          const pick = pool[Math.floor(Math.random() * pool.length)];
+          this.onStartAiPractice({ gameId: pick, difficulty: 'normal' });
+        }
+      }
+    }, 1000);
+
+    this.network.startQuickMatch(
+      this.nickInput?.value || '',
+      () => {
+        this._stopQuickMatchFlow();
+        sound.play('start');
+        this.onEnteredRoom();
+      },
+      (errMsg) => {
+        this._stopQuickMatchFlow();
+        showToast(errMsg || '매칭에 실패했습니다.', 'error');
+      }
+    );
+  }
+
+  _stopQuickMatchFlow() {
+    if (this._qmTickTimer) {
+      clearInterval(this._qmTickTimer);
+      this._qmTickTimer = null;
+    }
+    this.network.stopQuickMatch();
+    this.qmModal?.classList.add('hidden');
+  }
+
+  openAiModal() {
+    if (this.aiSearchInput) this.aiSearchInput.value = '';
+    this._renderAiGameList();
+    this.aiModal?.classList.remove('hidden');
+  }
+
+  _renderAiGameList() {
+    if (!this.aiListEl) return;
+    const disabled = new Set(this.network.systemConfig?.disabledGames || []);
+    const q = (this.aiSearchInput?.value || '').trim().toLowerCase();
+    const list = GAME_CATALOG
+      .filter((g) => g.players === this.aiPlayersFilter && !disabled.has(g.id) && (!q || g.name.toLowerCase().includes(q)))
+      .slice(0, 60);
+
+    this.aiListEl.innerHTML = '';
+    for (const g of list) {
+      const btn = el('button', {
+        type: 'button',
+        className: 'picker-item',
+        onClick: () => {
+          sound.play('start');
+          this.aiModal?.classList.add('hidden');
+          if (this.onStartAiPractice) {
+            this.onStartAiPractice({ gameId: g.id, difficulty: this.aiDifficulty });
+          }
+        }
+      }, [
+        el('span', { textContent: g.icon }),
+        el('span', { textContent: `${g.name}` })
+      ]);
+      this.aiListEl.appendChild(btn);
+    }
+  }
+
   _checkPlayAllowed() {
     const sys = this.network.systemConfig || {};
-    if (sys.maintenanceMode && this.network.currentUser?.role !== 'admin') {
+    if (sys.maintenanceMode && !this.network.adminToken) {
       showToast('현재 서버 점검 중입니다. 잠시 후 다시 이용해 주세요.', 'error');
+      return false;
+    }
+    if (sys.allowGuestPlay === false && !this.network.currentUser && !this.network.adminToken) {
+      showToast('현재 회원만 이용할 수 있습니다. 로그인해 주세요.', 'error');
+      if (this.onRequireAuth) this.onRequireAuth();
       return false;
     }
     return true;

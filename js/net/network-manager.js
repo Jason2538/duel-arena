@@ -41,6 +41,7 @@ export class NetworkManager extends EventTarget {
     this.systemConfig = {
       announcement: '',
       allowSignup: true,
+      allowGuestPlay: true,
       maintenanceMode: false,
       disabledGames: [],
       featuredGames: []
@@ -65,6 +66,8 @@ export class NetworkManager extends EventTarget {
       this.transport.channel.addEventListener('message', (e) => {
         if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
           this.pollNow();
+        } else if (e.data?.type === 'qm_changed' && this.qmPollFn) {
+          this.qmPollFn();
         }
       });
     }
@@ -267,6 +270,50 @@ export class NetworkManager extends EventTarget {
     return this.transport.request('admin_reset_rankings', { token: this.authToken, adminToken: this.adminToken });
   }
 
+  async adminCreateUser({ username, password, nickname, rating = 1000 }) {
+    return this.transport.request('admin_create_user', {
+      token: this.authToken,
+      adminToken: this.adminToken,
+      username,
+      password,
+      nickname,
+      rating
+    });
+  }
+
+  async adminCloseAllRooms() {
+    return this.transport.request('admin_close_all_rooms', { token: this.authToken, adminToken: this.adminToken });
+  }
+
+  async adminChangePassword(newPassword) {
+    return this.transport.request('admin_change_password', {
+      token: this.authToken,
+      adminToken: this.adminToken,
+      newPassword
+    });
+  }
+
+  async adminExportDb() {
+    return this.transport.request('admin_export_db', { token: this.authToken, adminToken: this.adminToken });
+  }
+
+  async recordAiMatch({ gameId, maxPlayers, won, draw, reason }) {
+    const res = await this.transport.request('record_ai_match', {
+      token: this.authToken,
+      gameId,
+      maxPlayers,
+      won,
+      draw,
+      reason
+    });
+    if (res.ok && res.user) {
+      this.currentUser = res.user;
+      this._emit('auth', { user: this.currentUser });
+    }
+    if (res.ok) this._emit('match_recorded', res);
+    return res;
+  }
+
   // ----- Room State & Polling -----
   _applyRoomSnapshot(room) {
     if (!room) return;
@@ -349,11 +396,13 @@ export class NetworkManager extends EventTarget {
         if (onError) onError(String(err));
       }
     };
+    this.qmPollFn = pollQm;
     pollQm();
-    this.qmTimer = setInterval(pollQm, 900);
+    this.qmTimer = setInterval(pollQm, 500);
   }
 
   stopQuickMatch() {
+    this.qmPollFn = null;
     if (this.qmTimer) {
       clearInterval(this.qmTimer);
       this.qmTimer = null;
