@@ -4,17 +4,37 @@
 
 const MUTE_KEY = 'duel_arena_muted';
 const VOL_KEY = 'duel_arena_volume';
+const HAPTIC_KEY = 'duel_arena_haptic';
 
 class SoundManager {
   constructor() {
     this.ctx = null;
     this.muted = false;
     this.volume = 0.8;
+    this.hapticEnabled = true;
     try {
       this.muted = localStorage.getItem(MUTE_KEY) === '1';
       const v = Number(localStorage.getItem(VOL_KEY));
       if (!Number.isNaN(v) && v >= 0 && v <= 1 && localStorage.getItem(VOL_KEY) !== null) {
         this.volume = v;
+      }
+      this.hapticEnabled = localStorage.getItem(HAPTIC_KEY) !== '0';
+    } catch (_) {}
+  }
+
+  setHaptic(flag) {
+    this.hapticEnabled = Boolean(flag);
+    try {
+      localStorage.setItem(HAPTIC_KEY, this.hapticEnabled ? '1' : '0');
+    } catch (_) {}
+    return this.hapticEnabled;
+  }
+
+  vibrate(ms = 12) {
+    if (!this.hapticEnabled) return;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(ms);
       }
     } catch (_) {}
   }
@@ -77,6 +97,9 @@ class SoundManager {
   }
 
   play(name) {
+    if (name === 'place' || name === 'hit' || name === 'score' || name === 'win') {
+      this.vibrate(name === 'win' ? 24 : 10);
+    }
     if (this.muted || this.volume <= 0) return;
     switch (name) {
       case 'click':

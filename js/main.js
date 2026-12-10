@@ -109,7 +109,11 @@ async function boot() {
 
   const settingsCtrl = new SettingsController({
     network,
-    onSoundChanged: () => updateSoundButton()
+    onSoundChanged: () => updateSoundButton(),
+    onAiDiffChanged: (diff) => lobbyCtrl.setDefaultAiDifficulty(diff),
+    onPingChanged: () => {
+      if (pingTextEl) pingTextEl.textContent = network.getPingText();
+    }
   });
 
   const roomCtrl = new RoomController({

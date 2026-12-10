@@ -14,6 +14,7 @@ const CLIENT_ID_KEY = 'duel_arena_client_id';
 const NICK_KEY = 'duel_arena_nickname';
 const AUTH_TOKEN_KEY = 'duel_arena_auth_token';
 const ADMIN_TOKEN_KEY = 'duel_arena_admin_token';
+const GAS_URL_OVERRIDE_KEY = 'duel_arena_gas_url';
 
 function getOrCreateClientId() {
   try {
@@ -31,8 +32,9 @@ function getOrCreateClientId() {
 export class NetworkManager extends EventTarget {
   constructor() {
     super();
-    this.isLocalMode = !GAS_WEBAPP_URL;
-    this.transport = this.isLocalMode ? new LocalTransport() : new GasTransport(GAS_WEBAPP_URL);
+    const effectiveUrl = this.getEffectiveGasUrl();
+    this.isLocalMode = !effectiveUrl;
+    this.transport = this.isLocalMode ? new LocalTransport() : new GasTransport(effectiveUrl);
     this.clientId = getOrCreateClientId();
     this.nickname = this._loadNickname();
     this.authToken = this._loadAuthToken();
@@ -62,15 +64,14 @@ export class NetworkManager extends EventTarget {
     this.qmTimer = null;
     this._pollingInFlight = false;
 
-    if (this.isLocalMode && this.transport.channel) {
-      this.transport.channel.addEventListener('message', (e) => {
-        if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
-          this.pollNow();
-        } else if (e.data?.type === 'qm_changed' && this.qmPollFn) {
-          this.qmPollFn();
-        }
-      });
-    }
+    this._onBcMessage = (e) => {
+      if (e.data?.type === 'room_changed' && this.room && e.data.code === this.room.code) {
+        this.pollNow();
+      } else if (e.data?.type === 'qm_changed' && this.qmPollFn) {
+        this.qmPollFn();
+      }
+    };
+    this._bindLocalChannel();
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
@@ -79,6 +80,43 @@ export class NetworkManager extends EventTarget {
         }
       });
     }
+  }
+
+  _bindLocalChannel() {
+    if (this.isLocalMode && this.transport?.channel) {
+      this.transport.channel.addEventListener('message', this._onBcMessage);
+    }
+  }
+
+  getCustomGasUrl() {
+    try {
+      return (localStorage.getItem(GAS_URL_OVERRIDE_KEY) || '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  getEffectiveGasUrl() {
+    return this.getCustomGasUrl() || (GAS_WEBAPP_URL || '').trim();
+  }
+
+  setGasUrl(url) {
+    const clean = String(url || '').trim();
+    try {
+      if (clean) localStorage.setItem(GAS_URL_OVERRIDE_KEY, clean);
+      else localStorage.removeItem(GAS_URL_OVERRIDE_KEY);
+    } catch (_) {}
+
+    if (this.transport && typeof this.transport.close === 'function') {
+      this.transport.close();
+    }
+    const effective = this.getEffectiveGasUrl();
+    this.isLocalMode = !effective;
+    this.transport = this.isLocalMode ? new LocalTransport() : new GasTransport(effective);
+    this._bindLocalChannel();
+    const pingText = this.getPingText();
+    this._emit('ping', { text: pingText });
+    return pingText;
   }
 
   _loadNickname() {

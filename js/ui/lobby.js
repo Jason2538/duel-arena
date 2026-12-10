@@ -7,6 +7,7 @@
 import { GAME_CATALOG } from '../games/catalog.js';
 import { qs, qsa, el, showToast } from '../utils/dom.js';
 import { sound } from '../utils/sound.js';
+import { getSavedAiDifficulty } from './settings.js';
 
 const CAT_LABELS = {
   turn: '턴제·두뇌',
@@ -31,7 +32,7 @@ export class LobbyController {
     this._qmSec = 0;
 
     this.aiPlayersFilter = 2;
-    this.aiDifficulty = 'normal';
+    this.aiDifficulty = getSavedAiDifficulty();
     this.aiSelectedGameId = 'omok';
 
     this.gridEl = qs('#games-grid');
@@ -85,7 +86,7 @@ export class LobbyController {
       this._stopQuickMatchFlow();
       sound.play('start');
       if (this.onStartAiPractice) {
-        this.onStartAiPractice({ gameId: 'omok', difficulty: 'normal' });
+        this.onStartAiPractice({ gameId: 'omok', difficulty: this.aiDifficulty });
       }
     });
 
@@ -190,7 +191,7 @@ export class LobbyController {
         if (this.onStartAiPractice) {
           const pool = ['omok', 'pong', 'air-hockey', 'connect4', 'reaction-2p'];
           const pick = pool[Math.floor(Math.random() * pool.length)];
-          this.onStartAiPractice({ gameId: pick, difficulty: 'normal' });
+          this.onStartAiPractice({ gameId: pick, difficulty: this.aiDifficulty });
         }
       }
     }, 1000);
@@ -218,8 +219,14 @@ export class LobbyController {
     this.qmModal?.classList.add('hidden');
   }
 
+  setDefaultAiDifficulty(diff) {
+    this.aiDifficulty = diff || 'normal';
+    qsa('[data-ai-diff]').forEach((b) => b.classList.toggle('active', b.dataset.aiDiff === this.aiDifficulty));
+  }
+
   openAiModal() {
     if (this.aiSearchInput) this.aiSearchInput.value = '';
+    qsa('[data-ai-diff]').forEach((b) => b.classList.toggle('active', b.dataset.aiDiff === this.aiDifficulty));
     this._renderAiGameList();
     this.aiModal?.classList.remove('hidden');
   }

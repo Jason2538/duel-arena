@@ -15,8 +15,33 @@
   <script>
     (function () {
       try {
+        var doc = document.documentElement;
         var t = localStorage.getItem('duel_arena_theme');
-        document.documentElement.dataset.theme = (t === 'rezero') ? 'rezero' : 'apple';
+        doc.dataset.theme = (t === 'rezero') ? 'rezero' : 'apple';
+        var m = localStorage.getItem('duel_arena_motion');
+        if (m === 'reduced') doc.dataset.motion = 'reduced';
+        var g = localStorage.getItem('duel_arena_grid_cols');
+        if (g === '2' || g === '3' || g === '4') doc.dataset.gridCols = g;
+        var sp = localStorage.getItem('duel_arena_show_ping');
+        if (sp === '0') doc.dataset.showPing = '0';
+        var sg = localStorage.getItem('duel_arena_show_guide');
+        if (sg === '0') doc.dataset.showGuide = '0';
+        var fs = localStorage.getItem('duel_arena_font_size');
+        if (fs === 'sm') doc.style.fontSize = '14px';
+        else if (fs === 'lg') doc.style.fontSize = '18px';
+        var acc = localStorage.getItem('duel_arena_accent');
+        var presets = {
+          blue: ['#0071E3', '#0077ED', 'rgba(0, 113, 227, 0.12)'],
+          purple: ['#A855F7', '#B975F9', 'rgba(168, 85, 247, 0.18)'],
+          emerald: ['#10B981', '#059669', 'rgba(16, 185, 129, 0.16)'],
+          coral: ['#F43F5E', '#E11D48', 'rgba(244, 63, 94, 0.16)'],
+          gold: ['#D97706', '#B45309', 'rgba(217, 119, 6, 0.16)']
+        };
+        if (acc && presets[acc]) {
+          doc.style.setProperty('--accent', presets[acc][0]);
+          doc.style.setProperty('--accent-hover', presets[acc][1]);
+          doc.style.setProperty('--accent-soft', presets[acc][2]);
+        }
       } catch (e) {
         document.documentElement.dataset.theme = 'apple';
       }
@@ -587,51 +612,172 @@
 
   <!-- Settings Modal -->
   <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true">
-    <div class="modal-card" style="max-width:500px;">
+    <div class="modal-card settings-modal-card">
       <div class="modal-header">
         <h3>⚙️ 환경 설정</h3>
         <button type="button" class="btn btn-ghost" id="btn-close-settings">닫기</button>
       </div>
-      <div class="switch-row">
-        <div>
-          <strong>화면 테마</strong>
-          <div class="hud-sub">애플 스튜디오 또는 리제로 월광 테마 선택</div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">화면 · 디자인</div>
+        <div class="switch-row">
+          <div>
+            <strong>화면 테마</strong>
+            <div class="hud-sub">스튜디오 또는 리제로 월광 테마 즉시 적용</div>
+          </div>
+          <div class="segmented seg-compact">
+            <button type="button" class="seg-btn active" data-setting-theme="apple">스튜디오</button>
+            <button type="button" class="seg-btn" data-setting-theme="rezero">월광 테마</button>
+          </div>
         </div>
-        <select class="input" id="setting-theme" style="width:170px;">
-          <option value="apple">애플 스튜디오</option>
-          <option value="rezero">리제로 월광</option>
-        </select>
-      </div>
-      <div class="switch-row">
-        <div>
-          <strong>효과음 음소거</strong>
-          <div class="hud-sub">모든 클릭·착수·승패 사운드 끄기</div>
+
+        <div class="switch-row">
+          <div>
+            <strong>포인트 컬러</strong>
+            <div class="hud-sub">버튼과 강조 색상을 취향에 맞게 변경</div>
+          </div>
+          <div class="swatch-group">
+            <button type="button" class="swatch-btn active" data-setting-accent="blue" title="블루" style="background:#0071E3;"></button>
+            <button type="button" class="swatch-btn" data-setting-accent="purple" title="퍼플" style="background:#A855F7;"></button>
+            <button type="button" class="swatch-btn" data-setting-accent="emerald" title="에메랄드" style="background:#10B981;"></button>
+            <button type="button" class="swatch-btn" data-setting-accent="coral" title="코랄" style="background:#F43F5E;"></button>
+            <button type="button" class="swatch-btn" data-setting-accent="gold" title="골드" style="background:#D97706;"></button>
+          </div>
         </div>
-        <input type="checkbox" id="setting-sound-mute">
-      </div>
-      <div class="switch-row">
-        <div>
-          <strong>효과음 볼륨 (<span id="setting-volume-label">80%</span>)</strong>
-          <div class="hud-sub">프로시저럴 사운드 크기 조절</div>
+
+        <div class="switch-row">
+          <div>
+            <strong>글자 크기</strong>
+            <div class="hud-sub">화면 전체 텍스트 크기 조절</div>
+          </div>
+          <div class="segmented seg-compact">
+            <button type="button" class="seg-btn" data-setting-font="sm">작게</button>
+            <button type="button" class="seg-btn active" data-setting-font="md">보통</button>
+            <button type="button" class="seg-btn" data-setting-font="lg">크게</button>
+          </div>
         </div>
-        <input type="range" class="range-input" id="setting-sound-volume" min="0" max="100" value="80">
-      </div>
-      <div class="switch-row">
-        <div>
-          <strong>모션 애니메이션 최소화</strong>
-          <div class="hud-sub">전환 효과와 카드 모션을 줄입니다</div>
+
+        <div class="switch-row">
+          <div>
+            <strong>게임 카드 배열</strong>
+            <div class="hud-sub">로비 게임 목록 열 수 (PC 기준)</div>
+          </div>
+          <div class="segmented seg-compact">
+            <button type="button" class="seg-btn" data-setting-grid="2">2열</button>
+            <button type="button" class="seg-btn active" data-setting-grid="3">3열</button>
+            <button type="button" class="seg-btn" data-setting-grid="4">4열</button>
+          </div>
         </div>
-        <input type="checkbox" id="setting-reduced-motion">
-      </div>
-      <div class="setting-group" style="margin-top:14px;">
-        <label class="setting-label" for="setting-nickname">기본 닉네임</label>
-        <div class="chat-form">
-          <input type="text" class="input" id="setting-nickname" maxlength="16" placeholder="게임에 표시될 기본 닉네임">
-          <button type="button" class="btn btn-primary" id="btn-save-setting-nick">저장</button>
+
+        <div class="switch-row">
+          <div>
+            <strong>모션 애니메이션 최소화</strong>
+            <div class="hud-sub">화면 전환과 카드 등장 모션을 줄입니다</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="setting-reduced-motion">
+            <span class="toggle-slider"></span>
+          </label>
         </div>
       </div>
-      <div style="margin-top:14px; display:flex; justify-content:flex-end;">
-        <button type="button" class="btn btn-ghost" id="btn-reset-local-settings">로컬 설정 초기화</button>
+
+      <div class="settings-section">
+        <div class="settings-section-title">사운드 · 조작</div>
+        <div class="switch-row">
+          <div>
+            <strong>효과음 켜기</strong>
+            <div class="hud-sub">클릭·착수·승패 사운드 활성화</div>
+          </div>
+          <div class="settings-control-inline">
+            <button type="button" class="mini-btn" id="btn-test-sound">🔊 테스트</button>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setting-sound-enabled" checked>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <strong>효과음 볼륨 (<span id="setting-volume-label">80%</span>)</strong>
+            <div class="hud-sub">조절 후 손을 떼면 미리듣기 소리가 납니다</div>
+          </div>
+          <input type="range" class="range-input" id="setting-sound-volume" min="0" max="100" value="80">
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <strong>모바일 진동 (햅틱)</strong>
+            <div class="hud-sub">착수·득점 시 지원 기기에서 진동 피드백</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="setting-haptic" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">게임 · AI · 화면 표시</div>
+        <div class="switch-row">
+          <div>
+            <strong>기본 AI 난이도</strong>
+            <div class="hud-sub">빠른 매치 AI 전환 및 AI 대전 기본 난이도</div>
+          </div>
+          <div class="segmented seg-compact">
+            <button type="button" class="seg-btn" data-setting-ai-diff="easy">입문</button>
+            <button type="button" class="seg-btn active" data-setting-ai-diff="normal">보통</button>
+            <button type="button" class="seg-btn" data-setting-ai-diff="hard">고수</button>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <strong>게임 학습 가이드 표시</strong>
+            <div class="hud-sub">경기 하단의 목표·조작·전략 안내 패널</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="setting-show-guide" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <strong>네트워크 핑 표시기</strong>
+            <div class="hud-sub">우측 하단 연결 상태 및 응답 지연 배지</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="setting-show-ping" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="settings-section-title">프로필 · 네트워크</div>
+        <div class="setting-group" style="margin-top:10px;">
+          <label class="setting-label" for="setting-nickname">기본 닉네임</label>
+          <div class="chat-form">
+            <input type="text" class="input" id="setting-nickname" maxlength="16" placeholder="게임에 표시될 기본 닉네임">
+            <button type="button" class="btn btn-primary" id="btn-save-setting-nick">저장</button>
+          </div>
+        </div>
+
+        <div class="setting-group" style="margin-top:12px;">
+          <label class="setting-label" for="setting-gas-url">Google Apps Script 서버 URL (선택)</label>
+          <div class="hud-sub" id="setting-net-status" style="margin-bottom:6px;">현재: 로컬 멀티탭 모드</div>
+          <div class="chat-form">
+            <input type="url" class="input" id="setting-gas-url" placeholder="https://script.google.com/macros/s/.../exec">
+            <button type="button" class="btn btn-secondary" id="btn-save-gas-url">적용</button>
+            <button type="button" class="btn btn-ghost" id="btn-clear-gas-url">로컬</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-footer">
+        <button type="button" class="btn btn-ghost" id="btn-reset-local-settings">모든 설정 기본값 복원</button>
+        <button type="button" class="btn btn-primary" id="btn-close-settings-footer">완료</button>
       </div>
     </div>
   </div>
