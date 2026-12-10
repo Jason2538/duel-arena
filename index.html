@@ -43,7 +43,7 @@
         <button type="button" class="nav-link active" data-nav="lobby">로비</button>
         <button type="button" class="nav-link" data-nav="catalog">게임 3,000종</button>
         <button type="button" class="nav-link" data-nav="ranking">랭킹</button>
-        <button type="button" class="nav-link hidden" data-nav="admin">관리자</button>
+        <button type="button" class="nav-link" data-nav="admin">관리자</button>
       </nav>
 
       <div class="topbar-actions">
@@ -155,8 +155,8 @@
         <h2 class="section-heading">이용 안내</h2>
         <div class="guide-list">
           <div class="guide-item">
-            <h3 class="guide-item-title">회원가입 · 구글 드라이브 DB 랭킹</h3>
-            <p class="guide-item-body">첫 가입자는 자동으로 관리자 권한을 부여받으며, 모든 회원과 전적 데이터는 Google Drive 폴더(DUEL_ARENA_DB)에 안전하게 보관됩니다.</p>
+            <h3 class="guide-item-title">비회원 플레이 · 회원 랭킹 · 관리자</h3>
+            <p class="guide-item-body">비회원으로도 3,000종 게임을 바로 즐길 수 있으며, 로그인하면 전적과 레이팅이 Google Drive DB(DUEL_ARENA_DB) 랭킹에 기록됩니다. 관리자 메뉴는 비밀번호 인증으로 보호됩니다.</p>
           </div>
           <div class="guide-item">
             <h3 class="guide-item-title">2인·3인·4인 각 1,000종 · 총 3,000종</h3>
@@ -240,7 +240,10 @@
             <h2 class="section-heading">관리자 통합 대시보드</h2>
             <p class="hud-sub" id="admin-db-info">데이터베이스 정보를 확인 중...</p>
           </div>
-          <button type="button" class="btn btn-secondary" id="btn-admin-refresh">새로고침</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="btn-admin-refresh">새로고침</button>
+            <button type="button" class="btn btn-ghost" id="btn-admin-logout">관리자 잠금</button>
+          </div>
         </div>
 
         <div class="cat-tabs" style="margin-bottom:18px;">
@@ -462,11 +465,14 @@
   <!-- Auth Login / Register Overlay -->
   <div class="auth-overlay hidden" id="auth-overlay" role="dialog" aria-modal="true">
     <div class="auth-card">
-      <div class="brand-mark" style="margin-bottom:4px;">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>DUEL ARENA</span>
+      <div class="modal-header" style="margin-bottom:6px;">
+        <div class="brand-mark">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>DUEL ARENA</span>
+        </div>
+        <button type="button" class="btn btn-ghost" id="btn-close-auth">닫기</button>
       </div>
-      <p class="hud-sub">로그인하거나 새 계정을 만들어 랭킹과 3,000종 게임을 즐기세요.</p>
+      <p class="hud-sub">로그인하거나 새 계정을 만들면 랭킹과 전적이 저장됩니다. 비회원으로도 모든 게임을 바로 즐길 수 있습니다.</p>
 
       <div class="auth-tabs">
         <button type="button" class="seg-btn active" data-auth-tab="login">로그인</button>
@@ -482,7 +488,24 @@
         <button type="submit" class="btn btn-primary" id="auth-submit-btn">로그인</button>
       </form>
 
-      <p class="auth-hint">처음 가입하는 첫 번째 회원은 자동으로 최고 관리자 권한을 부여받으며, Google Drive(DUEL_ARENA_DB) 또는 로컬 저장소에 기록됩니다.</p>
+      <button type="button" class="btn btn-secondary" id="btn-guest-continue" style="width:100%; margin-top:10px;">비회원으로 바로 시작</button>
+
+      <p class="auth-hint">로그인·회원가입 시 전적과 레이팅이 Google Drive(DUEL_ARENA_DB) 랭킹에 기록됩니다.</p>
+    </div>
+  </div>
+
+  <!-- Admin Password Gate Modal -->
+  <div class="modal-backdrop hidden" id="admin-auth-modal" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:400px;">
+      <div class="modal-header">
+        <h3>관리자 비밀번호 인증</h3>
+        <button type="button" class="btn btn-ghost" id="btn-close-admin-auth">닫기</button>
+      </div>
+      <p class="hud-sub" style="margin-bottom:14px;">관리자 페이지에 접근하려면 관리자 비밀번호를 입력하세요.</p>
+      <form class="auth-form" id="admin-auth-form">
+        <input type="password" class="input" id="admin-password-input" placeholder="관리자 비밀번호 입력" required>
+        <button type="submit" class="btn btn-primary">인증하고 들어가기</button>
+      </form>
     </div>
   </div>
 

@@ -18,6 +18,8 @@ var ACTIVE_ROOMS_KEY = 'DUEL_ACTIVE_ROOMS';
 var QM_KEY = 'DUEL_QM_QUEUE';
 var QM_MATCH_PREFIX = 'DUEL_QM_MATCH_';
 var SESS_PREFIX = 'DUEL_SESS_';
+var ADM_SESS_PREFIX = 'DUEL_ADM_';
+var DEFAULT_ADMIN_PASS = '113050';
 var DB_FOLDER_NAME = 'DUEL_ARENA_DB';
 var DB_FOLDER_PROP = 'DUEL_DB_FOLDER_ID';
 var DB_CACHE_PREFIX = 'DUEL_DB_TBL_';
@@ -92,6 +94,10 @@ function doPost(e) {
         return jsonOut(withLock(function () { return handleAuthLogin(body); }));
       case 'auth_logout':
         return jsonOut(withLock(function () { return handleAuthLogout(body); }));
+      case 'admin_auth':
+        return jsonOut(withLock(function () { return handleAdminAuth(body); }));
+      case 'admin_logout':
+        return jsonOut(withLock(function () { return handleAdminLogout(body); }));
       case 'admin_update_user':
         return jsonOut(withLock(function () { return handleAdminUpdateUser(body); }));
       case 'admin_delete_user':
@@ -317,12 +323,42 @@ function resolveSessionUser(token) {
   return null;
 }
 
+function getAdminPassword() {
+  try {
+    var p = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD');
+    if (p) return String(p);
+  } catch (e) {}
+  return DEFAULT_ADMIN_PASS;
+}
+
+function handleAdminAuth(body) {
+  var pw = String(body.password || '');
+  if (pw !== getAdminPassword()) {
+    return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 비밀번호가 올바르지 않습니다.' };
+  }
+  var adminToken = 'adm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  saveJson(ADM_SESS_PREFIX + adminToken, { createdAt: Date.now() });
+  return { ok: true, adminToken: adminToken, serverTime: Date.now() };
+}
+
+function handleAdminLogout(body) {
+  if (body.adminToken) {
+    deleteJson(ADM_SESS_PREFIX + String(body.adminToken));
+  }
+  return { ok: true, serverTime: Date.now() };
+}
+
 function requireAdmin(body) {
-  var user = resolveSessionUser(body.token);
-  if (!user) return { ok: false, error: 'UNAUTHORIZED', message: '로그인이 필요합니다.' };
-  if (user.banned) return { ok: false, error: 'BANNED', message: '정지된 계정입니다.' };
-  if (user.role !== 'admin') return { ok: false, error: 'FORBIDDEN', message: '관리자 권한이 필요합니다.' };
-  return { ok: true, user: user };
+  var admToken = String(body.adminToken || '');
+  if (!admToken) {
+    return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 비밀번호 인증이 필요합니다.' };
+  }
+  var sess = loadJson(ADM_SESS_PREFIX + admToken);
+  if (!sess) {
+    return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 인증이 만료되었습니다. 비밀번호를 다시 입력하세요.' };
+  }
+  var curUser = resolveSessionUser(body.token);
+  return { ok: true, user: curUser || null };
 }
 
 function handleAuthRegister(body) {
@@ -351,14 +387,13 @@ function handleAuthRegister(body) {
 
   var now = Date.now();
   var salt = Math.random().toString(36).slice(2) + now.toString(36);
-  var isFirstUser = tbl.users.length === 0;
   var user = {
     id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
     username: username,
     nickname: nickname,
     salt: salt,
     passwordHash: hashPassword(salt, password),
-    role: isFirstUser ? 'admin' : 'user',
+    role: 'user',
     banned: false,
     rating: 1000,
     wins: 0,
@@ -681,8 +716,8 @@ function handleAdminDeleteUser(body) {
   var auth = requireAdmin(body);
   if (!auth.ok) return auth;
   var userId = String(body.userId || '');
-  if (userId === auth.user.id) {
-    return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 로그인된 관리자 계정은 삭제할 수 없습니다.' };
+  if (auth.user && userId === auth.user.id) {
+    return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 로그인된 계정은 삭제할 수 없습니다.' };
   }
   var tbl = loadUsers();
   var next = [];

@@ -8,6 +8,8 @@ const ACTIVE_ROOMS_KEY = 'DUEL_LOCAL_ACTIVE_ROOMS';
 const QM_KEY = 'DUEL_LOCAL_QM_QUEUE';
 const QM_MATCH_PREFIX = 'DUEL_LOCAL_QM_MATCH_';
 const SESS_PREFIX = 'DUEL_LOCAL_SESS_';
+const ADM_SESS_PREFIX = 'DUEL_LOCAL_ADM_';
+const DEFAULT_ADMIN_PASS = '113050';
 const DB_USERS_KEY = 'DUEL_LOCAL_DB_USERS';
 const DB_MATCHES_KEY = 'DUEL_LOCAL_DB_MATCHES';
 const DB_SYSTEM_KEY = 'DUEL_LOCAL_DB_SYSTEM';
@@ -155,11 +157,15 @@ export class LocalTransport {
   }
 
   _requireAdmin(body) {
-    const u = this._resolveUser(body.token);
-    if (!u) return { ok: false, error: 'UNAUTHORIZED', message: '로그인이 필요합니다.' };
-    if (u.banned) return { ok: false, error: 'BANNED', message: '정지된 계정입니다.' };
-    if (u.role !== 'admin') return { ok: false, error: 'FORBIDDEN', message: '관리자 권한이 필요합니다.' };
-    return { ok: true, user: u };
+    const admToken = String(body.adminToken || '');
+    if (!admToken) {
+      return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 비밀번호 인증이 필요합니다.' };
+    }
+    const sess = this._load(ADM_SESS_PREFIX + admToken);
+    if (!sess) {
+      return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 인증이 만료되었습니다. 비밀번호를 다시 입력하세요.' };
+    }
+    return { ok: true, user: this._resolveUser(body.token) || null };
   }
 
   _trackActiveRoom(code, add) {
@@ -397,7 +403,7 @@ export class LocalTransport {
           nickname,
           salt,
           passwordHash: hashPasswordLocal(salt, password),
-          role: tbl.users.length === 0 ? 'admin' : 'user',
+          role: 'user',
           banned: false,
           rating: 1000,
           wins: 0,
@@ -445,6 +451,20 @@ export class LocalTransport {
 
       case 'auth_logout': {
         if (body.token) this._remove(SESS_PREFIX + String(body.token));
+        return { ok: true, serverTime: now };
+      }
+
+      case 'admin_auth': {
+        if (String(body.password || '') !== DEFAULT_ADMIN_PASS) {
+          return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 비밀번호가 올바르지 않습니다.' };
+        }
+        const adminToken = 'adm_' + now.toString(36) + '_' + Math.random().toString(36).slice(2);
+        this._save(ADM_SESS_PREFIX + adminToken, { createdAt: now });
+        return { ok: true, adminToken, serverTime: now };
+      }
+
+      case 'admin_logout': {
+        if (body.adminToken) this._remove(ADM_SESS_PREFIX + String(body.adminToken));
         return { ok: true, serverTime: now };
       }
 
@@ -558,7 +578,7 @@ export class LocalTransport {
         const auth = this._requireAdmin(body);
         if (!auth.ok) return auth;
         const uid = String(body.userId || '');
-        if (uid === auth.user.id) return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 관리자 계정은 삭제할 수 없습니다.' };
+        if (auth.user && uid === auth.user.id) return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 로그인된 계정은 삭제할 수 없습니다.' };
         const tbl = this._loadUsers();
         const next = tbl.users.filter((u) => u.id !== uid);
         if (next.length === tbl.users.length) return { ok: false, error: 'USER_NOT_FOUND', message: '회원을 찾을 수 없습니다.' };

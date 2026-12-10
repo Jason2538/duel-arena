@@ -7,14 +7,19 @@ import { qs, qsa, escapeHtml, showToast } from '../utils/dom.js';
 import { sound } from '../utils/sound.js';
 
 export class AdminController {
-  constructor({ network, onSystemUpdated }) {
+  constructor({ network, onSystemUpdated, onLocked }) {
     this.network = network;
     this.onSystemUpdated = onSystemUpdated;
+    this.onLocked = onLocked;
     this.activeTab = 'dashboard';
     this.gamePage = 1;
     this.gamePageSize = 30;
     this.gameQuery = '';
+    this._pendingGrant = null;
 
+    this.authModal = qs('#admin-auth-modal');
+    this.authForm = qs('#admin-auth-form');
+    this.passwordInput = qs('#admin-password-input');
     this.statsEl = qs('#admin-stats-grid');
     this.dbInfoEl = qs('#admin-db-info');
     this.usersBodyEl = qs('#admin-users-body');
@@ -41,6 +46,35 @@ export class AdminController {
     qs('#btn-admin-refresh')?.addEventListener('click', () => {
       sound.play('click');
       this.refreshAll();
+    });
+
+    qs('#btn-admin-logout')?.addEventListener('click', async () => {
+      sound.play('click');
+      await this.network.adminLogout();
+      showToast('관리자 모드가 잠겼습니다.');
+      if (this.onLocked) this.onLocked();
+    });
+
+    qs('#btn-close-admin-auth')?.addEventListener('click', () => {
+      this._pendingGrant = null;
+      this.authModal?.classList.add('hidden');
+    });
+
+    this.authForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pw = this.passwordInput?.value || '';
+      const res = await this.network.adminLogin(pw);
+      if (!res.ok) {
+        sound.play('hit');
+        showToast(res.message || '비밀번호가 올바르지 않습니다.', 'error');
+        return;
+      }
+      sound.play('start');
+      if (this.passwordInput) this.passwordInput.value = '';
+      this.authModal?.classList.add('hidden');
+      const cb = this._pendingGrant;
+      this._pendingGrant = null;
+      if (cb) cb();
     });
 
     this.userSearchEl?.addEventListener('input', () => this.loadUsers());
@@ -83,6 +117,21 @@ export class AdminController {
         showToast(res.message || '초기화 실패', 'error');
       }
     });
+  }
+
+  async requestAccess(onGranted) {
+    if (this.network.adminToken) {
+      const check = await this.network.adminOverview();
+      if (check.ok) {
+        onGranted();
+        return;
+      }
+      await this.network.adminLogout();
+    }
+    this._pendingGrant = onGranted;
+    if (this.passwordInput) this.passwordInput.value = '';
+    this.authModal?.classList.remove('hidden');
+    this.passwordInput?.focus();
   }
 
   switchTab(tab) {

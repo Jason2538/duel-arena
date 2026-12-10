@@ -73,6 +73,10 @@ async function boot() {
     onSystemUpdated: () => {
       renderAnnouncement(network.systemConfig);
       lobbyCtrl.renderCatalog();
+    },
+    onLocked: () => {
+      switchView('#view-lobby');
+      qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === 'lobby'));
     }
   });
 
@@ -143,19 +147,18 @@ async function boot() {
         showToast('대기실이나 게임 중에는 먼저 나가기 버튼을 눌러 이동해 주세요.');
         return;
       }
-      qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
-
       if (target === 'ranking') {
+        qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
         switchView('#view-ranking');
         rankingCtrl.refresh();
       } else if (target === 'admin') {
-        if (network.currentUser?.role !== 'admin') {
-          showToast('관리자 권한이 필요합니다.', 'error');
-          return;
-        }
-        switchView('#view-admin');
-        adminCtrl.refreshAll();
+        adminCtrl.requestAccess(() => {
+          qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
+          switchView('#view-admin');
+          adminCtrl.refreshAll();
+        });
       } else {
+        qsa('.nav-link[data-nav]').forEach((b) => b.classList.toggle('active', b === btn));
         switchView('#view-lobby');
         if (target === 'catalog') qs('#catalog-section')?.scrollIntoView({ behavior: 'smooth' });
         else window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -178,10 +181,10 @@ async function boot() {
   renderAnnouncement(network.systemConfig);
   lobbyCtrl.renderCatalog();
 
-  // Handle ?room=CODE invite link after auth session check
+  // Handle ?room=CODE invite link for both guests and logged-in users
   const params = new URLSearchParams(window.location.search);
   const inviteCode = params.get('room');
-  if (inviteCode && network.currentUser) {
+  if (inviteCode) {
     if (qs('#input-room-code')) qs('#input-room-code').value = inviteCode.toUpperCase();
     const res = await network.probeRoom(inviteCode);
     if (res.ok) {

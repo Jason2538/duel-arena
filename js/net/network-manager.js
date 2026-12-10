@@ -13,6 +13,7 @@ import { RtcMesh } from './rtc-mesh.js';
 const CLIENT_ID_KEY = 'duel_arena_client_id';
 const NICK_KEY = 'duel_arena_nickname';
 const AUTH_TOKEN_KEY = 'duel_arena_auth_token';
+const ADMIN_TOKEN_KEY = 'duel_arena_admin_token';
 
 function getOrCreateClientId() {
   try {
@@ -35,6 +36,7 @@ export class NetworkManager extends EventTarget {
     this.clientId = getOrCreateClientId();
     this.nickname = this._loadNickname();
     this.authToken = this._loadAuthToken();
+    this.adminToken = this._loadAdminToken();
     this.currentUser = null;
     this.systemConfig = {
       announcement: '',
@@ -97,6 +99,22 @@ export class NetworkManager extends EventTarget {
     try {
       if (this.authToken) localStorage.setItem(AUTH_TOKEN_KEY, this.authToken);
       else localStorage.removeItem(AUTH_TOKEN_KEY);
+    } catch (_) {}
+  }
+
+  _loadAdminToken() {
+    try {
+      return sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  _saveAdminToken(token) {
+    this.adminToken = token || '';
+    try {
+      if (this.adminToken) sessionStorage.setItem(ADMIN_TOKEN_KEY, this.adminToken);
+      else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
     } catch (_) {}
   }
 
@@ -192,8 +210,27 @@ export class NetworkManager extends EventTarget {
   }
 
   // ----- Admin API -----
+  async adminLogin(password) {
+    const res = await this.transport.request('admin_auth', { password });
+    if (res.ok && res.adminToken) {
+      this._saveAdminToken(res.adminToken);
+    }
+    return res;
+  }
+
+  async adminLogout() {
+    const tok = this.adminToken;
+    this._saveAdminToken('');
+    if (!tok) return { ok: true };
+    try {
+      return await this.transport.request('admin_logout', { adminToken: tok });
+    } catch (_) {
+      return { ok: true };
+    }
+  }
+
   async adminOverview() {
-    const res = await this.transport.request('admin_overview', { token: this.authToken });
+    const res = await this.transport.request('admin_overview', { token: this.authToken, adminToken: this.adminToken });
     if (res.ok && res.system) {
       this.systemConfig = res.system;
       this._emit('system', { system: this.systemConfig });
@@ -202,23 +239,23 @@ export class NetworkManager extends EventTarget {
   }
 
   async adminListUsers(query = '') {
-    return this.transport.request('admin_list_users', { token: this.authToken, query });
+    return this.transport.request('admin_list_users', { token: this.authToken, adminToken: this.adminToken, query });
   }
 
   async adminUpdateUser(userId, patch) {
-    return this.transport.request('admin_update_user', { token: this.authToken, userId, patch });
+    return this.transport.request('admin_update_user', { token: this.authToken, adminToken: this.adminToken, userId, patch });
   }
 
   async adminDeleteUser(userId) {
-    return this.transport.request('admin_delete_user', { token: this.authToken, userId });
+    return this.transport.request('admin_delete_user', { token: this.authToken, adminToken: this.adminToken, userId });
   }
 
   async adminCloseRoom(code) {
-    return this.transport.request('admin_close_room', { token: this.authToken, code });
+    return this.transport.request('admin_close_room', { token: this.authToken, adminToken: this.adminToken, code });
   }
 
   async adminUpdateSystem(patch) {
-    const res = await this.transport.request('admin_update_system', { token: this.authToken, patch });
+    const res = await this.transport.request('admin_update_system', { token: this.authToken, adminToken: this.adminToken, patch });
     if (res.ok && res.system) {
       this.systemConfig = res.system;
       this._emit('system', { system: this.systemConfig });
@@ -227,7 +264,7 @@ export class NetworkManager extends EventTarget {
   }
 
   async adminResetRankings() {
-    return this.transport.request('admin_reset_rankings', { token: this.authToken });
+    return this.transport.request('admin_reset_rankings', { token: this.authToken, adminToken: this.adminToken });
   }
 
   // ----- Room State & Polling -----

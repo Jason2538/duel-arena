@@ -1,5 +1,5 @@
 /**
- * 로그인 & 회원가입 인증 게이트 컨트롤러
+ * 로그인 & 회원가입 인증 컨트롤러 (비회원 플레이 기본 허용 + 선택 로그인)
  */
 
 import { qs, qsa, showToast } from '../utils/dom.js';
@@ -9,7 +9,7 @@ export class AuthController {
   constructor({ network, onAuthChanged }) {
     this.network = network;
     this.onAuthChanged = onAuthChanged;
-    this.mode = 'login'; // 'login' | 'register'
+    this.mode = 'login';
 
     this.overlay = qs('#auth-overlay');
     this.form = qs('#auth-form');
@@ -20,7 +20,6 @@ export class AuthController {
     this.submitBtn = qs('#auth-submit-btn');
     this.userBtn = qs('#btn-user-menu');
     this.userLabel = qs('#user-menu-label');
-    this.adminNavBtn = qs('.nav-link[data-nav="admin"]');
 
     this._bindEvents();
   }
@@ -38,13 +37,24 @@ export class AuthController {
       await this.submit();
     });
 
+    qs('#btn-guest-continue')?.addEventListener('click', () => {
+      sound.play('click');
+      this.closeAuthOverlay();
+    });
+
+    qs('#btn-close-auth')?.addEventListener('click', () => {
+      sound.play('click');
+      this.closeAuthOverlay();
+    });
+
     this.userBtn?.addEventListener('click', async () => {
       if (this.network.currentUser) {
         sound.play('click');
         await this.network.logout();
-        showToast('로그아웃되었습니다.');
-        this.openAuthOverlay('login');
+        showToast('로그아웃되었습니다. 비회원 상태로 계속 이용하실 수 있습니다.');
+        this.syncUserUi();
       } else {
+        sound.play('click');
         this.openAuthOverlay('login');
       }
     });
@@ -89,12 +99,7 @@ export class AuthController {
       sound.play('start');
       this.closeAuthOverlay();
       if (this.passwordInput) this.passwordInput.value = '';
-      showToast(
-        res.user.role === 'admin'
-          ? `${res.user.nickname}님 (관리자) 환영합니다!`
-          : `${res.user.nickname}님 환영합니다!`,
-        'success'
-      );
+      showToast(`${res.user.nickname}님 환영합니다!`, 'success');
       this.syncUserUi();
       if (this.onAuthChanged) this.onAuthChanged(res.user);
     } finally {
@@ -103,29 +108,17 @@ export class AuthController {
   }
 
   async restoreSession() {
-    if (!this.network.authToken) {
-      await this.network.fetchMe();
-      this.syncUserUi();
-      this.openAuthOverlay('login');
-      return null;
-    }
     const res = await this.network.fetchMe();
     this.syncUserUi();
-    if (!res.ok || !res.user) {
-      this.openAuthOverlay('login');
-      return null;
-    }
+    // 비회원도 바로 플레이할 수 있으므로 미로그인 상태에서도 오버레이를 강제로 띄우지 않음
     this.closeAuthOverlay();
-    return res.user;
+    return res.ok ? res.user : null;
   }
 
   syncUserUi() {
     const u = this.network.currentUser;
     if (this.userLabel) {
-      this.userLabel.textContent = u ? `${u.nickname} · 로그아웃` : '로그인';
-    }
-    if (this.adminNavBtn) {
-      this.adminNavBtn.classList.toggle('hidden', !u || u.role !== 'admin');
+      this.userLabel.textContent = u ? `${u.nickname} · 로그아웃` : '로그인 / 가입';
     }
     const nickInput = qs('#input-nickname');
     if (nickInput && u && !nickInput.value) {

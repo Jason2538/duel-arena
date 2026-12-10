@@ -285,15 +285,15 @@ export function runGasSimTests() {
   // =========================================================================
   // Drive DB · Auth · Ranking · Admin Scenarios
   // =========================================================================
-  let adminToken, adminId, userToken, userId;
+  let user1Token, user1Id, userToken, userId, adminToken;
 
-  // 13. 회원가입 (첫 가입자는 자동 admin, 두 번째 가입자는 user) + Drive 폴더 생성 확인
+  // 13. 회원가입 (일반 회원 생성 + 비회원도 방 이용 가능, Drive 폴더 생성 확인)
   {
-    const reg1 = callPost({ action: 'auth_register', username: 'admin1', password: 'pw1234', nickname: '초대관리자' });
+    const reg1 = callPost({ action: 'auth_register', username: 'user1', password: 'pw1234', nickname: '유저1' });
     assert.equal(reg1.ok, true);
-    assert.equal(reg1.user.role, 'admin');
-    adminToken = reg1.token;
-    adminId = reg1.user.id;
+    assert.equal(reg1.user.role, 'user');
+    user1Token = reg1.token;
+    user1Id = reg1.user.id;
     assert.ok(driveFolders.has('DUEL_ARENA_DB'), 'Google Drive DUEL_ARENA_DB 폴더가 생성되어야 함');
 
     const reg2 = callPost({ action: 'auth_register', username: 'player2', password: 'pw1234', nickname: '도전자2' });
@@ -306,7 +306,7 @@ export function runGasSimTests() {
 
   // 14. 중복 아이디 거절
   {
-    const dup = callPost({ action: 'auth_register', username: 'ADMIN1', password: 'pw1234', nickname: '중복' });
+    const dup = callPost({ action: 'auth_register', username: 'USER1', password: 'pw1234', nickname: '중복' });
     assert.equal(dup.ok, false);
     assert.equal(dup.error, 'USERNAME_TAKEN');
     passed++;
@@ -331,14 +331,14 @@ export function runGasSimTests() {
   // 16. 실제 경기 결과(round_result) -> 회원 전적·레이팅·랭킹 자동 반영
   let rankedRoomCode;
   {
-    const rm = callPost({ action: 'create_room', maxPlayers: 2, clientId: 'rc1', userId: adminId, nickname: '초대관리자' });
+    const rm = callPost({ action: 'create_room', maxPlayers: 2, clientId: 'rc1', userId: user1Id, nickname: '유저1' });
     rankedRoomCode = rm.room.code;
     callPost({ action: 'join_room', code: rankedRoomCode, clientId: 'rc2', userId: userId, nickname: '도전자2' });
     callPost({ action: 'push_event', code: rankedRoomCode, slot: 'host', type: 'round_result', payload: { winnerSlot: 'host', reason: '5목' } });
 
-    const rk = callPost({ action: 'get_rankings', filter: 'all', sortBy: 'rating', token: adminToken });
+    const rk = callPost({ action: 'get_rankings', filter: 'all', sortBy: 'rating', token: user1Token });
     assert.equal(rk.ok, true);
-    assert.equal(rk.rankings[0].id, adminId);
+    assert.equal(rk.rankings[0].id, user1Id);
     assert.equal(rk.rankings[0].rating, 1025);
     assert.equal(rk.rankings[0].wins, 1);
     assert.equal(rk.rankings[1].rating, 985);
@@ -347,13 +347,21 @@ export function runGasSimTests() {
     passed++;
   }
 
-  // 17. 관리자 권한 검증 (일반 유저는 admin_overview 거부, 관리자는 허용)
+  // 17. 관리자 비밀번호(113050) 인증 검증 (토큰 없음/오답 거절, 113050 허용)
   {
     const denied = callPost({ action: 'admin_overview', token: userToken });
     assert.equal(denied.ok, false);
-    assert.equal(denied.error, 'FORBIDDEN');
+    assert.equal(denied.error, 'ADMIN_AUTH_REQUIRED');
 
-    const ov = callPost({ action: 'admin_overview', token: adminToken });
+    const wrongAdm = callPost({ action: 'admin_auth', password: '000000' });
+    assert.equal(wrongAdm.ok, false);
+    assert.equal(wrongAdm.error, 'INVALID_ADMIN_PASSWORD');
+
+    const okAdm = callPost({ action: 'admin_auth', password: '113050' });
+    assert.equal(okAdm.ok, true);
+    adminToken = okAdm.adminToken;
+
+    const ov = callPost({ action: 'admin_overview', adminToken });
     assert.equal(ov.ok, true);
     assert.equal(ov.stats.totalUsers, 2);
     assert.equal(ov.dbFolderName, 'DUEL_ARENA_DB');
@@ -363,7 +371,7 @@ export function runGasSimTests() {
 
   // 18. 관리자 회원 정지(로그인 차단) & 해제
   {
-    const ban = callPost({ action: 'admin_update_user', token: adminToken, userId: userId, patch: { banned: true } });
+    const ban = callPost({ action: 'admin_update_user', adminToken, userId: userId, patch: { banned: true } });
     assert.equal(ban.ok, true);
     assert.equal(ban.user.banned, true);
 
@@ -371,7 +379,7 @@ export function runGasSimTests() {
     assert.equal(blocked.ok, false);
     assert.equal(blocked.error, 'USER_BANNED');
 
-    callPost({ action: 'admin_update_user', token: adminToken, userId: userId, patch: { banned: false } });
+    callPost({ action: 'admin_update_user', adminToken, userId: userId, patch: { banned: false } });
     const unblocked = callPost({ action: 'auth_login', username: 'player2', password: 'pw1234' });
     assert.equal(unblocked.ok, true);
     passed++;
@@ -379,7 +387,7 @@ export function runGasSimTests() {
 
   // 19. 관리자 활성 방 강제 종료
   {
-    const cl = callPost({ action: 'admin_close_room', token: adminToken, code: rankedRoomCode });
+    const cl = callPost({ action: 'admin_close_room', adminToken, code: rankedRoomCode });
     assert.equal(cl.ok, true);
     const pr = callPost({ action: 'probe_room', code: rankedRoomCode });
     assert.equal(pr.ok, false);
@@ -390,7 +398,7 @@ export function runGasSimTests() {
   {
     const sysRes = callPost({
       action: 'admin_update_system',
-      token: adminToken,
+      adminToken,
       patch: { announcement: '공지 테스트', allowSignup: false, toggleDisabledGame: 'omok' }
     });
     assert.equal(sysRes.ok, true);
@@ -404,14 +412,19 @@ export function runGasSimTests() {
     passed++;
   }
 
-  // 21. 관리자 시즌 랭킹 전체 초기화
+  // 21. 관리자 시즌 랭킹 전체 초기화 & 관리자 잠금(로그아웃)
   {
-    const rst = callPost({ action: 'admin_reset_rankings', token: adminToken });
+    const rst = callPost({ action: 'admin_reset_rankings', adminToken });
     assert.equal(rst.ok, true);
-    const rk = callPost({ action: 'get_rankings', filter: 'all', token: adminToken });
+    const rk = callPost({ action: 'get_rankings', filter: 'all', token: user1Token });
     assert.equal(rk.rankings[0].rating, 1000);
     assert.equal(rk.rankings[0].wins, 0);
     assert.equal(rk.recentMatches.length, 0);
+
+    callPost({ action: 'admin_logout', adminToken });
+    const afterLock = callPost({ action: 'admin_overview', adminToken });
+    assert.equal(afterLock.ok, false);
+    assert.equal(afterLock.error, 'ADMIN_AUTH_REQUIRED');
     passed++;
   }
 
