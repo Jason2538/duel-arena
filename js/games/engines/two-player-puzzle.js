@@ -44,12 +44,13 @@ export class NumberBaseballGame extends BaseGame {
   onRemoteEvent(evt) {
     if (!evt) return;
     if (evt.actionType === 'set_secret') {
-      this.oppSecret = evt.secret;
+      this.oppSecret = true; // 상대가 정했다는 사실만 받는다 (숫자는 서로 보내지 않음)
       if (this.mySecret && this.oppSecret) {
         this.setBanner(`${this.getPlayerName(this.turn)} 차례 · 추리 숫자를 입력하세요`);
       }
       this.render();
     } else if (evt.actionType === 'guess') {
+      if (!this.mySecret || !this._valid3(evt.guess)) return;
       const res = this._judge(this.mySecret, evt.guess);
       this.sendGameEvent('result', { guess: evt.guess, ...res, targetSlot: evt.slot });
       this.logs.unshift(`${this.getPlayerName(evt.slot)}: ${evt.guess} → ${res.strike}S ${res.ball}B`);
@@ -64,7 +65,8 @@ export class NumberBaseballGame extends BaseGame {
       this.setBanner(`${this.getPlayerName(this.turn)} 차례`);
       this.render();
     } else if (evt.actionType === 'result') {
-      this.logs.unshift(`${this.getPlayerName(evt.targetSlot)}: ${evt.guess} → ${evt.strike}S ${evt.ball}B`);
+      if (!this._valid3(evt.guess)) return;
+      this.logs.unshift(`${this.getPlayerName(evt.targetSlot)}: ${evt.guess} → ${Number(evt.strike)}S ${Number(evt.ball)}B`);
       if (evt.strike === 3) {
         this.scores[evt.targetSlot] = 1;
         this.updateHudScores();
@@ -98,7 +100,7 @@ export class NumberBaseballGame extends BaseGame {
         }
         this.mySecret = val;
         sound.play('place');
-        this.sendGameEvent('set_secret', { secret: val });
+        this.sendGameEvent('set_secret');
         if (this.oppSecret) this.setBanner(`${this.getPlayerName(this.turn)} 차례`);
         else this.setBanner('상대방이 비밀 숫자를 정할 때까지 대기 중...');
         this.render();
@@ -138,7 +140,13 @@ export class NumberBaseballGame extends BaseGame {
 
     const logBox = document.createElement('div');
     logBox.className = 'chat-log';
-    logBox.innerHTML = this.logs.map((l) => `<div class="chat-msg">${l}</div>`).join('');
+    // 상대가 보낸 글자가 들어가므로 innerHTML을 쓰지 않는다.
+    for (const line of this.logs) {
+      const row = document.createElement('div');
+      row.className = 'chat-msg';
+      row.textContent = line;
+      logBox.appendChild(row);
+    }
     this.panel.appendChild(logBox);
   }
 }

@@ -64,8 +64,8 @@ export class RoomController {
     const code = this.network.room?.code;
     if (!code) return window.location.href;
     const base = `${window.location.origin}${window.location.pathname}?room=${code}`;
-    const customGas = this.network.getCustomGasUrl?.() || '';
-    return customGas ? `${base}&gas=${encodeURIComponent(customGas)}` : base;
+    const gasUrl = this.network.getInviteGasUrl?.() || '';
+    return gasUrl ? `${base}&gas=${encodeURIComponent(gasUrl)}` : base;
   }
 
   _bindEvents() {

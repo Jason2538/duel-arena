@@ -226,7 +226,9 @@ export class GameShellController {
       ]));
     }
     if (this.resultRematchEl) {
-      this.resultRematchEl.textContent = this.network.currentUser
+      this.resultRematchEl.textContent = !this.network.isLocalMode
+        ? 'AI 연습 경기는 랭킹에 반영되지 않습니다. 회원끼리 대결하면 점수가 올라갑니다.'
+        : this.network.currentUser
         ? '로그인 계정 랭킹에 학습 경기 기록이 반영되었습니다!'
         : '재도전하거나 로그인해 내 랭킹에 전적을 쌓아보세요.';
     }

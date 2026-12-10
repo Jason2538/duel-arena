@@ -2,6 +2,8 @@
 <html lang="ko" data-theme="apple">
 <head>
   <meta charset="UTF-8">
+  <!-- 이 사이트의 js 폴더에 있는 코드만 실행하도록 제한 (페이지에 몰래 끼워 넣은 코드 차단) -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>DUEL ARENA — 2·3·4인 온라인 미니게임 3,000종</title>
   <link rel="manifest" href="./manifest.webmanifest">
@@ -12,41 +14,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="DUEL ARENA">
   <meta name="theme-color" content="#0071E3">
-  <script>
-    (function () {
-      try {
-        var doc = document.documentElement;
-        var t = localStorage.getItem('duel_arena_theme');
-        doc.dataset.theme = (t === 'rezero') ? 'rezero' : 'apple';
-        var m = localStorage.getItem('duel_arena_motion');
-        if (m === 'reduced') doc.dataset.motion = 'reduced';
-        var g = localStorage.getItem('duel_arena_grid_cols');
-        if (g === '2' || g === '3' || g === '4') doc.dataset.gridCols = g;
-        var sp = localStorage.getItem('duel_arena_show_ping');
-        if (sp === '0') doc.dataset.showPing = '0';
-        var sg = localStorage.getItem('duel_arena_show_guide');
-        if (sg === '0') doc.dataset.showGuide = '0';
-        var fs = localStorage.getItem('duel_arena_font_size');
-        if (fs === 'sm') doc.style.fontSize = '14px';
-        else if (fs === 'lg') doc.style.fontSize = '18px';
-        var acc = localStorage.getItem('duel_arena_accent');
-        var presets = {
-          blue: ['#0071E3', '#0077ED', 'rgba(0, 113, 227, 0.12)'],
-          purple: ['#A855F7', '#B975F9', 'rgba(168, 85, 247, 0.18)'],
-          emerald: ['#10B981', '#059669', 'rgba(16, 185, 129, 0.16)'],
-          coral: ['#F43F5E', '#E11D48', 'rgba(244, 63, 94, 0.16)'],
-          gold: ['#D97706', '#B45309', 'rgba(217, 119, 6, 0.16)']
-        };
-        if (acc && presets[acc]) {
-          doc.style.setProperty('--accent', presets[acc][0]);
-          doc.style.setProperty('--accent-hover', presets[acc][1]);
-          doc.style.setProperty('--accent-soft', presets[acc][2]);
-        }
-      } catch (e) {
-        document.documentElement.dataset.theme = 'apple';
-      }
-    })();
-  </script>
+  <script src="./js/boot-theme.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Noto+Sans+KR:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
@@ -402,7 +370,7 @@
             <button type="button" class="btn btn-secondary" id="btn-admin-reset-rankings">시즌 랭킹 전체 초기화</button>
           </div>
           <form class="chat-form" id="admin-change-pw-form" style="margin-top:18px; max-width:420px;">
-            <input type="password" class="input" id="admin-new-admin-pw" minlength="4" placeholder="새 관리자 비밀번호 (4자 이상)" required>
+            <input type="password" class="input" id="admin-new-admin-pw" minlength="6" placeholder="새 관리자 비밀번호 (6자 이상)" required>
             <button type="submit" class="btn btn-secondary">관리자 비밀번호 변경</button>
           </form>
         </div>
@@ -563,13 +531,14 @@
   <div class="modal-backdrop hidden" id="admin-auth-modal" role="dialog" aria-modal="true">
     <div class="modal-card" style="max-width:400px;">
       <div class="modal-header">
-        <h3>관리자 비밀번호 인증</h3>
+        <h3>관리자 로그인</h3>
         <button type="button" class="btn btn-ghost" id="btn-close-admin-auth">닫기</button>
       </div>
-      <p class="hud-sub" style="margin-bottom:14px;">관리자 페이지에 접근하려면 관리자 비밀번호를 입력하세요.</p>
+      <p class="hud-sub" style="margin-bottom:14px;">관리자 페이지에 접근하려면 관리자 아이디와 비밀번호를 입력하세요.</p>
       <form class="auth-form" id="admin-auth-form">
+        <input type="text" class="input" id="admin-username-input" maxlength="16" placeholder="관리자 아이디" autocomplete="username" autocapitalize="none" required>
         <input type="password" class="input" id="admin-password-input" placeholder="관리자 비밀번호 입력" required>
-        <button type="submit" class="btn btn-primary">인증하고 들어가기</button>
+        <button type="submit" class="btn btn-primary">로그인</button>
       </form>
     </div>
   </div>

@@ -11,6 +11,9 @@
  *    - Who has access: Anyone
  *    (First run will prompt Google Drive permission to auto-create/access the "DUEL_ARENA_DB" folder.)
  * 4. Copy the Web App URL into js/config.js (GAS_WEBAPP_URL).
+ * 5. 관리자 비밀번호 설정: Apps Script 왼쪽 톱니바퀴(프로젝트 설정) -> 스크립트 속성 -> 속성 추가
+ *    - 이름: ADMIN_PASSWORD / 값: 6자 이상 비밀번호 (관리자 아이디는 admin)
+ *    이 저장소는 누구나 볼 수 있으므로 비밀번호를 코드에 적지 마세요.
  */
 
 var ROOM_PREFIX = 'DUEL_ROOM_';
@@ -19,7 +22,18 @@ var QM_KEY = 'DUEL_QM_QUEUE';
 var QM_MATCH_PREFIX = 'DUEL_QM_MATCH_';
 var SESS_PREFIX = 'DUEL_SESS_';
 var ADM_SESS_PREFIX = 'DUEL_ADM_';
-var DEFAULT_ADMIN_PASS = '113050';
+var ADMIN_PASS_PROP = 'ADMIN_PASSWORD';
+var ADMIN_USERNAME = 'admin'; // 관리자 로그인 아이디 (일반 회원은 이 아이디로 가입 불가)
+var ADMIN_PASS_MIN_LEN = 6;
+var ADMIN_SESSION_MS = 12 * 60 * 60 * 1000; // 12시간
+var USER_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30일
+var DB_FILE_PROP_PREFIX = 'DUEL_DB_FILE_';
+var FAIL_PREFIX = 'DUEL_FAIL_';
+var MIN_MATCH_MS = 4000; // 시작 요청 뒤 이 시간이 지나야 정식 경기로 인정
+var RATED_PAIR_DAILY_LIMIT = 10; // 같은 회원끼리 하루에 랭킹에 반영되는 최대 경기 수
+var ROOM_PHASES = ['lobby', 'countdown', 'playing', 'result'];
+var CLIENT_EVENT_TYPES = ['chat', 'emote', 'game_evt', 'rt_delta', 'rematch_vote', 'start_match', 'phase_change', 'round_result'];
+var HOST_ONLY_EVENT_TYPES = ['start_match', 'phase_change', 'round_result'];
 var DB_FOLDER_NAME = 'DUEL_ARENA_DB';
 var DB_FOLDER_PROP = 'DUEL_DB_FOLDER_ID';
 var DB_CACHE_PREFIX = 'DUEL_DB_TBL_';
@@ -48,7 +62,7 @@ function doPost(e) {
   var body = {};
   try {
     var raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
-    body = JSON.parse(raw);
+    body = JSON.parse(raw) || {};
   } catch (err) {
     return jsonOut({ ok: false, error: 'INVALID_JSON', message: '잘못된 요청 형식입니다.' });
   }
@@ -156,53 +170,91 @@ function getDbFolder() {
   var props = PropertiesService.getScriptProperties();
   var folderId = props.getProperty(DB_FOLDER_PROP);
   if (folderId) {
-    try {
-      var existing = DriveApp.getFolderById(folderId);
-      if (existing && (!existing.isTrashed || !existing.isTrashed())) {
-        return existing;
-      }
-    } catch (e) {}
+    // 이미 쓰던 폴더를 못 열었을 때 새 폴더를 만들면 회원 정보가 빈 상태로 시작되므로, 오류로 멈춘다.
+    var existing = DriveApp.getFolderById(folderId);
+    if (existing.isTrashed && existing.isTrashed()) {
+      throw new Error('데이터 폴더(' + DB_FOLDER_NAME + ')가 휴지통에 있습니다. Google Drive에서 복원해 주세요.');
+    }
+    return existing;
   }
   var iter = DriveApp.getFoldersByName(DB_FOLDER_NAME);
-  var folder = iter.hasNext() ? iter.next() : DriveApp.createFolder(DB_FOLDER_NAME);
-  try { props.setProperty(DB_FOLDER_PROP, folder.getId()); } catch (e2) {}
+  var folder = null;
+  while (!folder && iter.hasNext()) {
+    var cand = iter.next();
+    if (!cand.isTrashed || !cand.isTrashed()) folder = cand;
+  }
+  if (!folder) folder = DriveApp.createFolder(DB_FOLDER_NAME);
+  props.setProperty(DB_FOLDER_PROP, folder.getId());
   return folder;
 }
 
-function loadTable(name, fallbackObj) {
-  var cacheKey = DB_CACHE_PREFIX + name;
-  try {
-    var cached = CacheService.getScriptCache().get(cacheKey);
-    if (cached) return JSON.parse(cached);
-  } catch (e) {}
-
-  var fileName = name + '.json';
-  try {
-    var folder = getDbFolder();
-    var files = folder.getFilesByName(fileName);
-    if (files.hasNext()) {
-      var raw = files.next().getBlob().getDataAsString();
-      if (raw) {
-        try { CacheService.getScriptCache().put(cacheKey, raw, DB_CACHE_TTL_SEC); } catch (e2) {}
-        return JSON.parse(raw);
-      }
+/** 저장 파일을 찾는다. 한 번도 만든 적이 없을 때만 null, 있던 파일을 못 열면 오류. */
+function findTableFile(name) {
+  var props = PropertiesService.getScriptProperties();
+  var fileId = props.getProperty(DB_FILE_PROP_PREFIX + name);
+  if (fileId) {
+    var known = DriveApp.getFileById(fileId);
+    if (known.isTrashed && known.isTrashed()) {
+      throw new Error(name + '.json 파일이 휴지통에 있습니다. Google Drive에서 복원해 주세요.');
     }
-  } catch (e3) {}
+    return known;
+  }
+  var files = getDbFolder().getFilesByName(name + '.json');
+  while (files.hasNext()) {
+    var f = files.next();
+    if (!f.isTrashed || !f.isTrashed()) {
+      props.setProperty(DB_FILE_PROP_PREFIX + name, f.getId());
+      return f;
+    }
+  }
+  return null;
+}
 
-  return JSON.parse(JSON.stringify(fallbackObj));
+/**
+ * fresh=true: 캐시를 건너뛰고 Drive에서 바로 읽는다. 읽은 값을 고쳐서 다시 저장할 때는 반드시 사용.
+ * 읽기에 실패하면 빈 목록을 돌려주지 않고 오류를 낸다(빈 목록이 저장되어 회원이 모두 지워지는 일을 막음).
+ */
+function loadTable(name, fallbackObj, fresh) {
+  var cacheKey = DB_CACHE_PREFIX + name;
+  if (!fresh) {
+    try {
+      var cached = CacheService.getScriptCache().get(cacheKey);
+      if (cached) return JSON.parse(cached);
+    } catch (e) {}
+  }
+
+  var file = findTableFile(name);
+  if (!file) return JSON.parse(JSON.stringify(fallbackObj));
+
+  var raw = file.getBlob().getDataAsString();
+  var obj = raw ? JSON.parse(raw) : null;
+  if (!obj || typeof obj !== 'object') {
+    throw new Error(name + '.json 파일을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');
+  }
+  if (!fresh) cacheTable(cacheKey, raw);
+  return obj;
 }
 
 function saveTable(name, obj) {
   var raw = JSON.stringify(obj);
   var cacheKey = DB_CACHE_PREFIX + name;
-  try { CacheService.getScriptCache().put(cacheKey, raw, DB_CACHE_TTL_SEC); } catch (e) {}
-  var fileName = name + '.json';
-  var folder = getDbFolder();
-  var files = folder.getFilesByName(fileName);
-  if (files.hasNext()) {
-    files.next().setContent(raw);
+  var file = findTableFile(name);
+  if (file) {
+    file.setContent(raw);
   } else {
-    folder.createFile(fileName, raw, 'application/json');
+    file = getDbFolder().createFile(name + '.json', raw, 'application/json');
+    PropertiesService.getScriptProperties().setProperty(DB_FILE_PROP_PREFIX + name, file.getId());
+  }
+  cacheTable(cacheKey, raw);
+}
+
+function cacheTable(cacheKey, raw) {
+  var cache = CacheService.getScriptCache();
+  try {
+    cache.put(cacheKey, raw, DB_CACHE_TTL_SEC);
+  } catch (e) {
+    // 100KB를 넘으면 캐시에 못 넣는다. 옛 내용이 남지 않도록 지운다.
+    try { cache.remove(cacheKey); } catch (e2) {}
   }
 }
 
@@ -217,8 +269,8 @@ function getDefaultSystem() {
   };
 }
 
-function loadSystem() {
-  var sys = loadTable('system', getDefaultSystem());
+function loadSystem(fresh) {
+  var sys = loadTable('system', getDefaultSystem(), fresh);
   if (!Array.isArray(sys.disabledGames)) sys.disabledGames = [];
   if (!Array.isArray(sys.featuredGames)) sys.featuredGames = [];
   if (typeof sys.allowSignup !== 'boolean') sys.allowSignup = true;
@@ -228,14 +280,14 @@ function loadSystem() {
   return sys;
 }
 
-function loadUsers() {
-  var tbl = loadTable('users', { users: [] });
+function loadUsers(fresh) {
+  var tbl = loadTable('users', { users: [] }, fresh);
   if (!Array.isArray(tbl.users)) tbl.users = [];
   return tbl;
 }
 
-function loadMatches() {
-  var tbl = loadTable('matches', { matches: [] });
+function loadMatches(fresh) {
+  var tbl = loadTable('matches', { matches: [] }, fresh);
   if (!Array.isArray(tbl.matches)) tbl.matches = [];
   return tbl;
 }
@@ -316,8 +368,32 @@ function sanitizeUserForClient(u) {
   };
 }
 
+function randomToken(prefix) {
+  return prefix + Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+}
+
+// ----- 비밀번호를 계속 틀리면 잠시 막기 -----
+function isFailLocked(key, limit, lockMs) {
+  var rec = loadJson(FAIL_PREFIX + key);
+  if (!rec) return false;
+  if (Date.now() - rec.ts > lockMs) {
+    deleteJson(FAIL_PREFIX + key);
+    return false;
+  }
+  return rec.count >= limit;
+}
+
+function addFail(key, lockMs) {
+  var rec = loadJson(FAIL_PREFIX + key);
+  var now = Date.now();
+  if (!rec || now - rec.ts > lockMs) rec = { count: 0, ts: now };
+  rec.count += 1;
+  rec.ts = now;
+  saveJson(FAIL_PREFIX + key, rec);
+}
+
 function createSessionToken(userId) {
-  var token = 'tk_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  var token = randomToken('tk_');
   saveJson(SESS_PREFIX + token, { userId: userId, createdAt: Date.now() });
   return token;
 }
@@ -326,6 +402,10 @@ function resolveSessionUser(token) {
   if (!token) return null;
   var sess = loadJson(SESS_PREFIX + String(token));
   if (!sess || !sess.userId) return null;
+  if (Date.now() - (sess.createdAt || 0) > USER_SESSION_MS) {
+    deleteJson(SESS_PREFIX + String(token));
+    return null;
+  }
   var usersTbl = loadUsers();
   for (var i = 0; i < usersTbl.users.length; i++) {
     if (usersTbl.users[i].id === sess.userId) {
@@ -335,22 +415,43 @@ function resolveSessionUser(token) {
   return null;
 }
 
+/** 스크립트 속성에 저장한 관리자 비밀번호. 없거나 6자보다 짧으면 null(관리자 기능 잠김). */
 function getAdminPassword() {
-  try {
-    var p = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD');
-    if (p) return String(p);
-  } catch (e) {}
-  return DEFAULT_ADMIN_PASS;
+  var p = PropertiesService.getScriptProperties().getProperty(ADMIN_PASS_PROP);
+  return (p && String(p).length >= ADMIN_PASS_MIN_LEN) ? String(p) : null;
+}
+
+/** 비밀번호가 바뀌면 값이 달라져서, 예전 비밀번호로 들어온 관리자가 모두 쫓겨난다. */
+function adminPassTag(token, password) {
+  return hashPassword(token, password);
+}
+
+function createAdminSession(password) {
+  var adminToken = randomToken('adm_');
+  saveJson(ADM_SESS_PREFIX + adminToken, { createdAt: Date.now(), passTag: adminPassTag(adminToken, password) });
+  return adminToken;
 }
 
 function handleAdminAuth(body) {
   var pw = String(body.password || '');
-  if (pw !== getAdminPassword()) {
-    return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 비밀번호가 올바르지 않습니다.' };
+  var current = getAdminPassword();
+  if (!current) {
+    return {
+      ok: false,
+      error: 'ADMIN_NOT_CONFIGURED',
+      message: '관리자 비밀번호가 아직 없습니다. Apps Script의 프로젝트 설정 → 스크립트 속성에 ADMIN_PASSWORD를 6자 이상으로 추가해 주세요.'
+    };
   }
-  var adminToken = 'adm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-  saveJson(ADM_SESS_PREFIX + adminToken, { createdAt: Date.now() });
-  return { ok: true, adminToken: adminToken, serverTime: Date.now() };
+  var lockMs = 10 * 60 * 1000;
+  if (isFailLocked('admin', 5, lockMs)) {
+    return { ok: false, error: 'TOO_MANY_ATTEMPTS', message: '비밀번호를 여러 번 틀려 잠시 막혔습니다. 10분 뒤에 다시 시도해 주세요.' };
+  }
+  if (String(body.username || '').trim().toLowerCase() !== ADMIN_USERNAME || pw !== current) {
+    addFail('admin', lockMs);
+    return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 아이디 또는 비밀번호가 올바르지 않습니다.' };
+  }
+  deleteJson(FAIL_PREFIX + 'admin');
+  return { ok: true, adminToken: createAdminSession(pw), serverTime: Date.now() };
 }
 
 function handleAdminLogout(body) {
@@ -366,7 +467,11 @@ function requireAdmin(body) {
     return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 비밀번호 인증이 필요합니다.' };
   }
   var sess = loadJson(ADM_SESS_PREFIX + admToken);
-  if (!sess) {
+  var current = getAdminPassword();
+  if (!sess || !current ||
+      Date.now() - (sess.createdAt || 0) > ADMIN_SESSION_MS ||
+      sess.passTag !== adminPassTag(admToken, current)) {
+    if (sess) deleteJson(ADM_SESS_PREFIX + admToken);
     return { ok: false, error: 'ADMIN_AUTH_REQUIRED', message: '관리자 인증이 만료되었습니다. 비밀번호를 다시 입력하세요.' };
   }
   var curUser = resolveSessionUser(body.token);
@@ -383,6 +488,9 @@ function handleAuthRegister(body) {
   var password = String(body.password || '');
   var nickname = sanitizeNickname(body.nickname || usernameRaw, '플레이어');
 
+  if (username === ADMIN_USERNAME) {
+    return { ok: false, error: 'USERNAME_TAKEN', message: '사용할 수 없는 아이디입니다.' };
+  }
   if (!/^[a-z0-9_]{3,16}$/.test(username)) {
     return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
   }
@@ -390,7 +498,7 @@ function handleAuthRegister(body) {
     return { ok: false, error: 'INVALID_PASSWORD', message: '비밀번호는 4자 이상이어야 합니다.' };
   }
 
-  var tbl = loadUsers();
+  var tbl = loadUsers(true);
   for (var i = 0; i < tbl.users.length; i++) {
     if (tbl.users[i].username === username) {
       return { ok: false, error: 'USERNAME_TAKEN', message: '이미 사용 중인 아이디입니다.' };
@@ -398,9 +506,9 @@ function handleAuthRegister(body) {
   }
 
   var now = Date.now();
-  var salt = Math.random().toString(36).slice(2) + now.toString(36);
+  var salt = randomToken('');
   var user = {
-    id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+    id: randomToken('u_').slice(0, 26),
     username: username,
     nickname: nickname,
     salt: salt,
@@ -438,7 +546,12 @@ function handleAuthRegister(body) {
 function handleAuthLogin(body) {
   var username = String(body.username || '').trim().toLowerCase();
   var password = String(body.password || '');
-  var tbl = loadUsers();
+  var failKey = 'login_' + username.slice(0, 16);
+  var lockMs = 5 * 60 * 1000;
+  if (isFailLocked(failKey, 10, lockMs)) {
+    return { ok: false, error: 'TOO_MANY_ATTEMPTS', message: '비밀번호를 여러 번 틀려 잠시 막혔습니다. 5분 뒤에 다시 시도해 주세요.' };
+  }
+  var tbl = loadUsers(true);
   var user = null;
   for (var i = 0; i < tbl.users.length; i++) {
     if (tbl.users[i].username === username) {
@@ -447,11 +560,13 @@ function handleAuthLogin(body) {
     }
   }
   if (!user || hashPassword(user.salt, password) !== user.passwordHash) {
+    if (user) addFail(failKey, lockMs);
     return { ok: false, error: 'INVALID_CREDENTIALS', message: '아이디 또는 비밀번호가 올바르지 않습니다.' };
   }
   if (user.banned) {
     return { ok: false, error: 'USER_BANNED', message: '관리자에 의해 이용이 정지된 계정입니다.' };
   }
+  deleteJson(FAIL_PREFIX + failKey);
   user.lastLoginAt = Date.now();
   saveTable('users', tbl);
 
@@ -493,18 +608,42 @@ function handleAuthLogout(body) {
 // Ranking & Match History
 // ============================================================================
 
+/** 같은 회원들끼리 최근 24시간 동안 랭킹에 반영된 경기 수 */
+function countRatedToday(matches, pairKey, now) {
+  var n = 0;
+  for (var i = 0; i < matches.length; i++) {
+    if (now - matches[i].ts > 24 * 60 * 60 * 1000) break; // 최신순으로 저장됨
+    if (matches[i].pairKey === pairKey) n++;
+  }
+  return n;
+}
+
+/**
+ * 랭킹은 서로 다른 로그인 회원이 2명 이상 참여한 경기만 반영한다.
+ * (비회원 상대나 같은 계정 두 개로 점수를 쌓는 것을 막음. 경기 기록 자체는 남긴다.)
+ */
 function recordMatchStats(room, winnerSlot, reason) {
   var players = room.players || {};
   var slots = Object.keys(players);
   var userIds = [];
   for (var i = 0; i < slots.length; i++) {
-    if (players[slots[i]] && players[slots[i]].userId) {
-      userIds.push(players[slots[i]].userId);
-    }
+    var uid = players[slots[i]] ? players[slots[i]].userId : null;
+    if (uid) userIds.push(uid);
   }
-  if (userIds.length === 0) return;
+  if (userIds.length === 0 || slots.length < 2) return;
 
-  var tbl = loadUsers();
+  userIds.sort();
+  var hasDuplicate = false;
+  for (var d = 1; d < userIds.length; d++) {
+    if (userIds[d] === userIds[d - 1]) hasDuplicate = true;
+  }
+  var now = Date.now();
+  var pairKey = userIds.join('|');
+  var mTbl = loadMatches(true);
+  var rated = userIds.length >= 2 && !hasDuplicate &&
+    countRatedToday(mTbl.matches, pairKey, now) < RATED_PAIR_DAILY_LIMIT;
+
+  var tbl = rated ? loadUsers(true) : { users: [] };
   var userMap = {};
   for (var j = 0; j < tbl.users.length; j++) {
     userMap[tbl.users[j].id] = tbl.users[j];
@@ -526,8 +665,8 @@ function recordMatchStats(room, winnerSlot, reason) {
       win: isWin
     });
 
-    if (p.userId && userMap[p.userId]) {
-      var u = userMap[p.userId];
+    var u = (rated && p.userId) ? userMap[p.userId] : null;
+    if (u && !u.banned) {
       u.gamesPlayed = (u.gamesPlayed || 0) + 1;
       u.byPlayers = u.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
       u.byPlayers[pKey] = u.byPlayers[pKey] || { wins: 0, games: 0 };
@@ -548,18 +687,19 @@ function recordMatchStats(room, winnerSlot, reason) {
       }
     }
   }
-  saveTable('users', tbl);
+  if (rated) saveTable('users', tbl);
 
-  var mTbl = loadMatches();
   mTbl.matches.unshift({
-    id: 'm_' + Date.now().toString(36),
-    ts: Date.now(),
+    id: 'm_' + now.toString(36),
+    ts: now,
     code: room.code,
     maxPlayers: room.maxPlayers,
     gameId: room.settings ? room.settings.gameId : 'omok',
     winnerSlot: winnerSlot || null,
     winnerName: (winnerSlot && players[winnerSlot]) ? players[winnerSlot].nickname : null,
-    reason: reason || '',
+    reason: String(reason || '').slice(0, 80),
+    rated: rated,
+    pairKey: rated ? pairKey : null,
     participants: participants
   });
   if (mTbl.matches.length > 500) {
@@ -616,10 +756,27 @@ function handleGetRankings(body) {
     }
   }
 
+  // 누구나 볼 수 있는 응답이므로 회원 번호와 로그인 아이디는 빼고 보낸다.
+  for (var h = 0; h < activeUsers.length; h++) {
+    delete activeUsers[h].id;
+    delete activeUsers[h].username;
+    delete activeUsers[h].lastLoginAt;
+  }
+
   var mTbl = loadMatches();
   var recentMatches = mTbl.matches.filter(function (m) {
     return (filter === 'all') || String(m.maxPlayers) === filter;
-  }).slice(0, 20);
+  }).slice(0, 20).map(function (m) {
+    return {
+      id: m.id,
+      ts: m.ts,
+      code: m.code,
+      maxPlayers: m.maxPlayers,
+      gameId: m.gameId,
+      winnerName: m.winnerName,
+      reason: m.reason
+    };
+  });
 
   return {
     ok: true,
@@ -706,7 +863,7 @@ function handleAdminUpdateUser(body) {
 
   var userId = String(body.userId || '');
   var patch = body.patch || {};
-  var tbl = loadUsers();
+  var tbl = loadUsers(true);
   var target = null;
   for (var i = 0; i < tbl.users.length; i++) {
     if (tbl.users[i].id === userId) { target = tbl.users[i]; break; }
@@ -741,7 +898,7 @@ function handleAdminDeleteUser(body) {
   if (auth.user && userId === auth.user.id) {
     return { ok: false, error: 'CANNOT_DELETE_SELF', message: '현재 로그인된 계정은 삭제할 수 없습니다.' };
   }
-  var tbl = loadUsers();
+  var tbl = loadUsers(true);
   var next = [];
   var removed = false;
   for (var i = 0; i < tbl.users.length; i++) {
@@ -766,7 +923,7 @@ function handleAdminCloseRoom(body) {
 function handleAdminUpdateSystem(body) {
   var auth = requireAdmin(body);
   if (!auth.ok) return auth;
-  var sys = loadSystem();
+  var sys = loadSystem(true);
   var patch = body.patch || {};
 
   if (typeof patch.announcement === 'string') sys.announcement = patch.announcement.slice(0, 200);
@@ -796,7 +953,7 @@ function handleAdminUpdateSystem(body) {
 function handleAdminResetRankings(body) {
   var auth = requireAdmin(body);
   if (!auth.ok) return auth;
-  var tbl = loadUsers();
+  var tbl = loadUsers(true);
   for (var i = 0; i < tbl.users.length; i++) {
     var u = tbl.users[i];
     u.rating = 1000;
@@ -817,25 +974,28 @@ function handleAdminCreateUser(body) {
   var auth = requireAdmin(body);
   if (!auth.ok) return auth;
   var username = String(body.username || '').trim().toLowerCase();
-  var password = String(body.password || '1234');
+  var password = String(body.password || '');
   var nickname = sanitizeNickname(body.nickname || username, '회원');
   var rating = Math.max(100, Number(body.rating || 1000));
+  if (username === ADMIN_USERNAME) {
+    return { ok: false, error: 'USERNAME_TAKEN', message: '사용할 수 없는 아이디입니다.' };
+  }
   if (!/^[a-z0-9_]{3,16}$/.test(username)) {
     return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
   }
   if (password.length < 4) {
     return { ok: false, error: 'INVALID_PASSWORD', message: '비밀번호는 4자 이상이어야 합니다.' };
   }
-  var tbl = loadUsers();
+  var tbl = loadUsers(true);
   for (var i = 0; i < tbl.users.length; i++) {
     if (tbl.users[i].username === username) {
       return { ok: false, error: 'USERNAME_TAKEN', message: '이미 사용 중인 아이디입니다.' };
     }
   }
   var now = Date.now();
-  var salt = Math.random().toString(36).slice(2) + now.toString(36);
+  var salt = randomToken('');
   var user = {
-    id: 'u_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7),
+    id: randomToken('u_').slice(0, 26),
     username: username,
     nickname: nickname,
     salt: salt,
@@ -873,13 +1033,13 @@ function handleAdminChangePassword(body) {
   var auth = requireAdmin(body);
   if (!auth.ok) return auth;
   var nextPw = String(body.newPassword || '').trim();
-  if (nextPw.length < 4) {
-    return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 4자 이상이어야 합니다.' };
+  if (nextPw.length < ADMIN_PASS_MIN_LEN) {
+    return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 6자 이상이어야 합니다.' };
   }
-  try {
-    PropertiesService.getScriptProperties().setProperty('ADMIN_PASSWORD', nextPw);
-  } catch (e) {}
-  return { ok: true, serverTime: Date.now() };
+  PropertiesService.getScriptProperties().setProperty(ADMIN_PASS_PROP, nextPw);
+  deleteJson(ADM_SESS_PREFIX + String(body.adminToken));
+  // 다른 곳에 로그인된 관리자는 모두 로그아웃되고, 지금 바꾼 사람만 새 토큰을 받는다.
+  return { ok: true, adminToken: createAdminSession(nextPw), serverTime: Date.now() };
 }
 
 function handleAdminExportDb(body) {
@@ -895,61 +1055,12 @@ function handleAdminExportDb(body) {
   };
 }
 
-function handleRecordAiMatch(body) {
-  var user = resolveSessionUser(body.token);
-  var now = Date.now();
-  var maxPlayers = Number(body.maxPlayers || 2);
-  var pKey = String(maxPlayers);
-  var gameId = String(body.gameId || 'omok');
-  var won = Boolean(body.won);
-  var draw = Boolean(body.draw);
-  var reason = String(body.reason || 'AI 학습 대전');
-
-  var mTbl = loadMatches();
-  mTbl.matches.unshift({
-    id: 'm_' + now.toString(36),
-    ts: now,
-    code: 'AI-MODE',
-    maxPlayers: maxPlayers,
-    gameId: gameId,
-    winnerSlot: won ? 'host' : (draw ? null : 'guest'),
-    winnerName: won ? (user ? user.nickname : '플레이어') : (draw ? null : 'AI 코치'),
-    reason: reason,
-    participants: []
-  });
-  if (mTbl.matches.length > 500) mTbl.matches = mTbl.matches.slice(0, 500);
-  saveTable('matches', mTbl);
-
-  if (!user) {
-    return { ok: true, user: null, serverTime: now };
-  }
-
-  var tbl = loadUsers();
-  var target = null;
-  for (var i = 0; i < tbl.users.length; i++) {
-    if (tbl.users[i].id === user.id) { target = tbl.users[i]; break; }
-  }
-  if (target) {
-    target.gamesPlayed = (target.gamesPlayed || 0) + 1;
-    target.byPlayers = target.byPlayers || { '2': { wins: 0, games: 0 }, '3': { wins: 0, games: 0 }, '4': { wins: 0, games: 0 } };
-    target.byPlayers[pKey] = target.byPlayers[pKey] || { wins: 0, games: 0 };
-    target.byPlayers[pKey].games += 1;
-    if (draw) {
-      target.draws = (target.draws || 0) + 1;
-    } else if (won) {
-      target.wins = (target.wins || 0) + 1;
-      target.byPlayers[pKey].wins += 1;
-      target.rating = (target.rating || 1000) + 10;
-      target.streak = (target.streak || 0) + 1;
-      if (target.streak > (target.bestStreak || 0)) target.bestStreak = target.streak;
-    } else {
-      target.losses = (target.losses || 0) + 1;
-      target.rating = Math.max(100, (target.rating || 1000) - 5);
-      target.streak = 0;
-    }
-    saveTable('users', tbl);
-  }
-  return { ok: true, user: sanitizeUserForClient(target), serverTime: now };
+/**
+ * AI 연습 경기는 전부 사용자 기기 안에서 진행되어 서버가 진짜인지 확인할 수 없다.
+ * 그래서 온라인 랭킹과 경기 기록에는 남기지 않는다(요청만 보내 점수를 올리는 조작을 막음).
+ */
+function handleRecordAiMatch() {
+  return { ok: true, user: null, ranked: false, serverTime: Date.now() };
 }
 
 // ============================================================================
@@ -988,6 +1099,57 @@ function sanitizeNickname(name, fallback) {
   return s || fallback;
 }
 
+/** clientId는 본인 확인용 열쇠이므로 다른 사람에게 절대 보내지 않는다. */
+function sanitizePlayersForClient(players) {
+  var out = {};
+  var slots = Object.keys(players || {});
+  for (var i = 0; i < slots.length; i++) {
+    var p = players[slots[i]];
+    out[slots[i]] = {
+      slot: p.slot,
+      nickname: p.nickname,
+      ready: p.ready,
+      joinedAt: p.joinedAt,
+      lastSeen: p.lastSeen
+    };
+  }
+  return out;
+}
+
+/** 요청을 보낸 사람이 실제로 앉아 있는 자리. 요청에 적힌 slot 값은 믿지 않는다. */
+function findSlot(room, body) {
+  var clientId = String((body && body.clientId) || '');
+  if (!clientId) return null;
+  var slots = Object.keys(room.players || {});
+  for (var i = 0; i < slots.length; i++) {
+    if (room.players[slots[i]].clientId === clientId) return slots[i];
+  }
+  return null;
+}
+
+function notInRoom() {
+  return { ok: false, error: 'NOT_IN_ROOM', message: '이 방의 참가자가 아닙니다.' };
+}
+
+/** 점검 모드·비회원 금지·정지 계정을 서버에서 확인하고, 로그인한 회원을 함께 돌려준다. */
+function checkPlayAllowed(body) {
+  var sys = loadSystem();
+  var user = resolveSessionUser(body.token);
+  if (user && user.banned) {
+    return { ok: false, error: 'USER_BANNED', message: '관리자에 의해 이용이 정지된 계정입니다.' };
+  }
+  if ((sys.maintenanceMode || !sys.allowGuestPlay) && body.adminToken && requireAdmin(body).ok) {
+    return { ok: true, user: user };
+  }
+  if (sys.maintenanceMode) {
+    return { ok: false, error: 'MAINTENANCE', message: '시스템 점검 중입니다. 잠시 후 이용해 주세요.' };
+  }
+  if (!sys.allowGuestPlay && !user) {
+    return { ok: false, error: 'LOGIN_REQUIRED', message: '로그인한 회원만 이용할 수 있습니다.' };
+  }
+  return { ok: true, user: user };
+}
+
 function sanitizeRoomForClient(room) {
   return {
     code: room.code,
@@ -998,7 +1160,7 @@ function sanitizeRoomForClient(room) {
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
     settings: room.settings,
-    players: room.players,
+    players: sanitizePlayersForClient(room.players),
     seriesScores: room.seriesScores || {},
     streak: room.streak || { slot: null, count: 0 },
     rematchVotes: room.rematchVotes || {}
@@ -1045,7 +1207,7 @@ function promoteHostIfNeeded(room) {
       if (room.streak && room.streak.slot === slot) {
         room.streak.slot = 'host';
       }
-      appendRoomEvent(room, 'host', 'host_promoted', { newHostClientId: promoted.clientId, previousSlot: slot });
+      appendRoomEvent(room, 'host', 'host_promoted', { previousSlot: slot });
       return;
     }
   }
@@ -1118,9 +1280,11 @@ function handleCreateRoom(body) {
   if (maxPlayers !== 2 && maxPlayers !== 3 && maxPlayers !== 4) {
     return { ok: false, error: 'INVALID_MAX_PLAYERS', message: '인원수는 2, 3, 4명 중 하나여야 합니다.' };
   }
-  var clientId = String(body.clientId || ('c_' + Math.random().toString(36).slice(2)));
+  var allowed = checkPlayAllowed(body);
+  if (!allowed.ok) return allowed;
+  var clientId = String(body.clientId || randomToken('c_'));
   var now = Date.now();
-  var room = createRoomRecord(maxPlayers, clientId, body.nickname, now, body.userId || null);
+  var room = createRoomRecord(maxPlayers, clientId, body.nickname, now, allowed.user ? allowed.user.id : null);
   return {
     ok: true,
     slot: 'host',
@@ -1136,6 +1300,9 @@ function handleJoinRoom(body) {
   if (!room) {
     return { ok: false, error: 'ROOM_NOT_FOUND', message: '존재하지 않거나 만료된 방 코드입니다.' };
   }
+  var allowed = checkPlayAllowed(body);
+  if (!allowed.ok) return allowed;
+  var userId = allowed.user ? allowed.user.id : null;
   var now = Date.now();
   var pruned = pruneGhosts(room, now);
   if (Object.keys(room.players).length === 0) {
@@ -1144,14 +1311,14 @@ function handleJoinRoom(body) {
     return { ok: false, error: 'ROOM_NOT_FOUND', message: '방이 종료되었습니다.' };
   }
 
-  var clientId = String(body.clientId || ('c_' + Math.random().toString(36).slice(2)));
+  var clientId = String(body.clientId || randomToken('c_'));
   var slots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
 
   for (var i = 0; i < slots.length; i++) {
     var s = slots[i];
     if (room.players[s] && room.players[s].clientId === clientId) {
       room.players[s].lastSeen = now;
-      if (body.userId) room.players[s].userId = body.userId;
+      if (userId) room.players[s].userId = userId;
       if (body.nickname) {
         room.players[s].nickname = sanitizeNickname(body.nickname, room.players[s].nickname);
       }
@@ -1193,7 +1360,7 @@ function handleJoinRoom(body) {
   room.players[assignedSlot] = {
     slot: assignedSlot,
     clientId: clientId,
-    userId: body.userId || null,
+    userId: userId,
     nickname: sanitizeNickname(body.nickname, defaultName),
     ready: false,
     joinedAt: now,
@@ -1240,6 +1407,7 @@ function handleSyncState(body) {
   return {
     ok: true,
     room: sanitizeRoomForClient(room),
+    mySlot: findSlot(room, body),
     serverTime: Date.now()
   };
 }
@@ -1247,7 +1415,7 @@ function handleSyncState(body) {
 function handleUpdateSettings(body) {
   var room = getRoom(body.code);
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
-  if (body.slot !== 'host') {
+  if (findSlot(room, body) !== 'host') {
     return { ok: false, error: 'FORBIDDEN', message: '방장만 설정을 변경할 수 있습니다.' };
   }
   var patch = body.settings || {};
@@ -1265,10 +1433,8 @@ function handleUpdateSettings(body) {
 function handleSetReady(body) {
   var room = getRoom(body.code);
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
-  var slot = String(body.slot || '');
-  if (!room.players[slot]) {
-    return { ok: false, error: 'PLAYER_NOT_FOUND', message: '참여자 정보를 찾을 수 없습니다.' };
-  }
+  var slot = findSlot(room, body);
+  if (!slot) return notInRoom();
   room.players[slot].ready = Boolean(body.ready);
   room.players[slot].lastSeen = Date.now();
   appendRoomEvent(room, slot, 'ready_changed', { slot: slot, ready: room.players[slot].ready });
@@ -1280,7 +1446,8 @@ function handleLeaveRoom(body) {
   var code = normalizeCode(body.code);
   var room = getRoom(code);
   if (!room) return { ok: true, serverTime: Date.now() };
-  var slot = String(body.slot || '');
+  var slot = findSlot(room, body);
+  if (!slot) return { ok: true, serverTime: Date.now() };
   if (room.players[slot]) {
     delete room.players[slot];
     if (room.rematchVotes) delete room.rematchVotes[slot];
@@ -1302,10 +1469,9 @@ function handleHeartbeat(body) {
   var room = getRoom(body.code);
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
   var now = Date.now();
-  var slot = String(body.slot || '');
-  if (room.players[slot]) {
-    room.players[slot].lastSeen = now;
-  }
+  var slot = findSlot(room, body);
+  if (!slot) return notInRoom();
+  room.players[slot].lastSeen = now;
   pruneGhosts(room, now);
   if (Object.keys(room.players).length === 0) {
     deleteJson(ROOM_PREFIX + room.code);
@@ -1313,20 +1479,30 @@ function handleHeartbeat(body) {
     return { ok: false, error: 'ROOM_CLOSED', message: '방이 종료되었습니다.' };
   }
   saveRoom(room);
-  return { ok: true, room: sanitizeRoomForClient(room), serverTime: now };
+  return { ok: true, room: sanitizeRoomForClient(room), mySlot: findSlot(room, body), serverTime: now };
 }
 
 function handlePushEvent(body) {
   var room = getRoom(body.code);
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
   var now = Date.now();
-  var fromSlot = String(body.slot || 'host');
+  var fromSlot = findSlot(room, body);
+  if (!fromSlot) return notInRoom();
   var type = String(body.type || '');
   var payload = body.payload || {};
 
-  if (room.players[fromSlot]) {
-    room.players[fromSlot].lastSeen = now;
+  if (CLIENT_EVENT_TYPES.indexOf(type) === -1) {
+    return { ok: false, error: 'INVALID_EVENT', message: '허용되지 않는 요청입니다.' };
   }
+  if (HOST_ONLY_EVENT_TYPES.indexOf(type) !== -1 && fromSlot !== 'host') {
+    return { ok: false, error: 'FORBIDDEN', message: '방장만 할 수 있습니다.' };
+  }
+  if ((payload.phase && ROOM_PHASES.indexOf(String(payload.phase)) === -1) ||
+      (type === 'round_result' && payload.winnerSlot && !room.players[String(payload.winnerSlot)])) {
+    return { ok: false, error: 'INVALID_EVENT', message: '허용되지 않는 요청입니다.' };
+  }
+
+  room.players[fromSlot].lastSeen = now;
 
   if (type === 'phase_change' && payload.phase) {
     room.phase = String(payload.phase);
@@ -1336,6 +1512,14 @@ function handlePushEvent(body) {
   }
 
   if (type === 'start_match') {
+    var needSlots = SLOTS_BY_MAX[room.maxPlayers] || ['host', 'guest'];
+    for (var n = 0; n < needSlots.length; n++) {
+      var np = room.players[needSlots[n]];
+      if (!np || (needSlots[n] !== 'host' && !np.ready)) {
+        return { ok: false, error: 'NOT_READY', message: '모든 참가자가 준비해야 시작할 수 있습니다.' };
+      }
+    }
+    room.matchStartedAt = now;
     room.phase = 'countdown';
     room.rematchVotes = {};
   }
@@ -1350,9 +1534,14 @@ function handlePushEvent(body) {
       }
     }
     room.phase = payload.phase ? String(payload.phase) : 'result';
-    try {
-      recordMatchStats(room, payload.winnerSlot || null, payload.reason || '');
-    } catch (e) {}
+    // 실제로 시작된 경기만, 한 경기에 한 번만 기록한다.
+    var startedAt = room.matchStartedAt || 0;
+    room.matchStartedAt = 0;
+    if (startedAt && now - startedAt >= MIN_MATCH_MS) {
+      try {
+        recordMatchStats(room, payload.winnerSlot || null, payload.reason || '');
+      } catch (e) {}
+    }
   }
 
   var evt = appendRoomEvent(room, fromSlot, type, payload);
@@ -1366,6 +1555,7 @@ function handlePushEvent(body) {
     });
     if (allVoted) {
       room.rematchVotes = {};
+      room.matchStartedAt = now;
       room.phase = 'countdown';
       appendRoomEvent(room, 'system', 'rematch_approved', {
         roundToken: String(now) + '_' + room.seq,
@@ -1380,6 +1570,7 @@ function handlePushEvent(body) {
     ok: true,
     seq: evt.seq,
     room: sanitizeRoomForClient(room),
+    mySlot: fromSlot,
     serverTime: now
   };
 }
@@ -1389,7 +1580,8 @@ function handlePollEvents(body) {
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
   var lastSeq = Number(body.lastSeq || 0);
   var lastSignalId = Number(body.lastSignalId || 0);
-  var mySlot = String(body.slot || '');
+  var mySlot = findSlot(room, body);
+  if (!mySlot) return notInRoom();
 
   var events = [];
   for (var i = 0; i < room.events.length; i++) {
@@ -1412,6 +1604,7 @@ function handlePollEvents(body) {
     events: events,
     rtcSignals: signals,
     room: sanitizeRoomForClient(room),
+    mySlot: mySlot,
     serverTime: Date.now()
   };
 }
@@ -1423,7 +1616,9 @@ function handleQuickMatch(body) {
     return { ok: false, error: 'INVALID_CLIENT', message: '클라이언트 ID가 필요합니다.' };
   }
   var nickname = sanitizeNickname(body.nickname, '플레이어');
-  var userId = body.userId || null;
+  var allowed = checkPlayAllowed(body);
+  if (!allowed.ok) return allowed;
+  var userId = allowed.user ? allowed.user.id : null;
 
   var existingMatch = loadJson(QM_MATCH_PREFIX + clientId);
   if (existingMatch) {
@@ -1497,11 +1692,13 @@ function handleQuickMatch(body) {
 function handleRtcSignal(body) {
   var room = getRoom(body.code);
   if (!room) return { ok: false, error: 'ROOM_NOT_FOUND', message: '방을 찾을 수 없습니다.' };
+  var fromSlot = findSlot(room, body);
+  if (!fromSlot) return notInRoom();
   room.signalSeq = (room.signalSeq || 0) + 1;
   var sig = {
     id: room.signalSeq,
     ts: Date.now(),
-    fromSlot: String(body.slot || ''),
+    fromSlot: fromSlot,
     toSlot: String(body.toSlot || ''),
     signal: body.signal || {}
   };

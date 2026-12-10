@@ -1,7 +1,7 @@
 /**
- * Google Apps Script (gas/Code.gs) VM 시뮬레이션 통합 테스트 (23개 시나리오)
+ * Google Apps Script (gas/Code.gs) VM 시뮬레이션 통합 테스트 (방·회원·랭킹·관리자 + 보안 시나리오)
  * - 2/3/4인 방 인원수, 정원 초과 거절, 방 코드 프로브, 설정/준비/재대결/빠른매칭/WebRTC/승계
- * - Google Drive DB(DUEL_ARENA_DB), 회원가입(첫 가입자 관리자), 로그인, 전적/랭킹, 관리자 API
+ * - Google Drive DB(DUEL_ARENA_DB), 회원가입, 로그인, 전적/랭킹, 관리자 API
  */
 
 import assert from 'node:assert/strict';
@@ -15,6 +15,8 @@ function loadGasHarness() {
   const store = new Map();
   const cacheMap = new Map();
   const driveFolders = new Map();
+  const driveFiles = new Map();
+  const faults = { read: false };
 
   function makeFolderObj(name, id) {
     const files = new Map();
@@ -32,11 +34,18 @@ function loadGasHarness() {
       },
       createFile: (fname, content) => {
         let data = String(content);
+        const fileId = 'file_' + (driveFiles.size + 1);
         const fObj = {
-          getBlob: () => ({ getDataAsString: () => data }),
+          getId: () => fileId,
+          isTrashed: () => false,
+          getBlob: () => {
+            if (faults.read) throw new Error('Drive 일시 오류');
+            return { getDataAsString: () => data };
+          },
           setContent: (next) => { data = String(next); }
         };
         files.set(fname, fObj);
+        driveFiles.set(fileId, fObj);
         return fObj;
       }
     };
@@ -53,12 +62,17 @@ function loadGasHarness() {
     Object,
     Utilities: {
       DigestAlgorithm: { SHA_256: 'SHA_256' },
+      getUuid: () => crypto.randomUUID(),
       computeDigest: (_alg, text) => Array.from(crypto.createHash('sha256').update(String(text)).digest())
     },
     DriveApp: {
       getFolderById: (id) => {
         for (const f of driveFolders.values()) if (f.getId() === id) return f;
         throw new Error('Folder not found');
+      },
+      getFileById: (id) => {
+        if (!driveFiles.has(id)) throw new Error('File not found');
+        return driveFiles.get(id);
       },
       getFoldersByName: (name) => {
         const f = driveFolders.get(name);
@@ -77,7 +91,10 @@ function loadGasHarness() {
     CacheService: {
       getScriptCache: () => ({
         get: (k) => cacheMap.get(k) ?? null,
-        put: (k, v) => cacheMap.set(k, v),
+        put: (k, v) => {
+          if (Buffer.byteLength(v) > 100 * 1024) throw new Error('Argument too large: value');
+          cacheMap.set(k, v);
+        },
         remove: (k) => cacheMap.delete(k)
       })
     },
@@ -113,11 +130,21 @@ function loadGasHarness() {
   };
   const callGet = () => JSON.parse(sandbox.doGet({}).getContent());
 
-  return { callPost, callGet, driveFolders };
+  return { callPost, callGet, driveFolders, store, cacheMap, faults };
+}
+
+const ADMIN_PW = 'test-admin-pw';
+
+/** 서버 시계를 잠시 앞으로 돌려 fn을 실행 */
+function atLater(ms, fn) {
+  const real = Date.now;
+  const base = real();
+  Date.now = () => base + ms;
+  try { return fn(); } finally { Date.now = real; }
 }
 
 export function runGasSimTests() {
-  const { callPost, callGet, driveFolders } = loadGasHarness();
+  const { callPost, callGet, driveFolders, store } = loadGasHarness();
   let passed = 0;
 
   // 1. doGet 헬스체크
@@ -190,11 +217,12 @@ export function runGasSimTests() {
 
   // 6. 호스트 설정 변경 및 비호스트 거절
   {
-    const bad = callPost({ action: 'update_settings', code: code2p, slot: 'guest', settings: { gameId: 'pong' } });
+    const bad = callPost({ action: 'update_settings', code: code2p, clientId: 'c2', slot: 'host', settings: { gameId: 'pong' } });
     assert.equal(bad.ok, false);
     const ok = callPost({
       action: 'update_settings',
       code: code2p,
+      clientId: 'c1',
       slot: 'host',
       settings: { gameId: 'air-hockey', matchFormat: 'bo3' }
     });
@@ -206,10 +234,10 @@ export function runGasSimTests() {
 
   // 7. 준비 토글 & 시퀀스 폴링
   {
-    const readyRes = callPost({ action: 'set_ready', code: code2p, slot: 'guest', ready: true });
+    const readyRes = callPost({ action: 'set_ready', code: code2p, clientId: 'c2', slot: 'guest', ready: true });
     assert.equal(readyRes.ok, true);
     assert.equal(readyRes.room.players.guest.ready, true);
-    const poll = callPost({ action: 'poll_events', code: code2p, slot: 'host', lastSeq: 0, lastSignalId: 0 });
+    const poll = callPost({ action: 'poll_events', code: code2p, clientId: 'c1', slot: 'host', lastSeq: 0, lastSignalId: 0 });
     assert.equal(poll.ok, true);
     assert.ok(poll.events.some((e) => e.type === 'ready_changed'));
     passed++;
@@ -220,17 +248,18 @@ export function runGasSimTests() {
     const res1 = callPost({
       action: 'push_event',
       code: code2p,
+      clientId: 'c1',
       slot: 'host',
       type: 'round_result',
       payload: { winnerSlot: 'host', phase: 'result' }
     });
     assert.equal(res1.room.seriesScores.host, 1);
     assert.equal(res1.room.streak.count, 1);
-    const v1 = callPost({ action: 'push_event', code: code2p, slot: 'guest', type: 'rematch_vote', payload: {} });
+    const v1 = callPost({ action: 'push_event', code: code2p, clientId: 'c2', slot: 'guest', type: 'rematch_vote', payload: {} });
     assert.equal(v1.room.rematchVotes.guest, true);
-    const v2 = callPost({ action: 'push_event', code: code2p, slot: 'host', type: 'rematch_vote', payload: {} });
+    const v2 = callPost({ action: 'push_event', code: code2p, clientId: 'c1', slot: 'host', type: 'rematch_vote', payload: {} });
     assert.equal(v2.room.seriesScores.host, 1);
-    const poll = callPost({ action: 'poll_events', code: code2p, slot: 'guest', lastSeq: res1.seq, lastSignalId: 0 });
+    const poll = callPost({ action: 'poll_events', code: code2p, clientId: 'c2', slot: 'guest', lastSeq: res1.seq, lastSignalId: 0 });
     assert.ok(poll.events.some((e) => e.type === 'rematch_approved'));
     passed++;
   }
@@ -254,12 +283,13 @@ export function runGasSimTests() {
     const sigRes = callPost({
       action: 'rtc_signal',
       code: code2p,
+      clientId: 'c1',
       slot: 'host',
       toSlot: 'guest',
       signal: { kind: 'offer', sdp: { type: 'offer', sdp: 'v=0...' } }
     });
     assert.equal(sigRes.ok, true);
-    const poll = callPost({ action: 'poll_events', code: code2p, slot: 'guest', lastSeq: 999, lastSignalId: 0 });
+    const poll = callPost({ action: 'poll_events', code: code2p, clientId: 'c2', slot: 'guest', lastSeq: 999, lastSignalId: 0 });
     assert.equal(poll.rtcSignals.length, 1);
     assert.equal(poll.rtcSignals[0].signal.kind, 'offer');
     passed++;
@@ -267,9 +297,11 @@ export function runGasSimTests() {
 
   // 11. 호스트 퇴장 시 자동 방장 승계
   {
-    const leaveRes = callPost({ action: 'leave_room', code: code2p, slot: 'host' });
+    const leaveRes = callPost({ action: 'leave_room', code: code2p, clientId: 'c1', slot: 'host' });
     assert.equal(leaveRes.ok, true);
-    assert.equal(leaveRes.room.players.host.clientId, 'c2');
+    assert.equal(leaveRes.room.players.host.nickname, '게스트1');
+    const after = callPost({ action: 'sync_state', code: code2p, clientId: 'c2' });
+    assert.equal(after.mySlot, 'host', '승계된 사람에게 새 자리를 알려 줘야 함');
     passed++;
   }
 
@@ -331,14 +363,17 @@ export function runGasSimTests() {
   // 16. 실제 경기 결과(round_result) -> 회원 전적·레이팅·랭킹 자동 반영
   let rankedRoomCode;
   {
-    const rm = callPost({ action: 'create_room', maxPlayers: 2, clientId: 'rc1', userId: user1Id, nickname: '유저1' });
+    const rm = callPost({ action: 'create_room', maxPlayers: 2, clientId: 'rc1', token: user1Token, nickname: '유저1' });
     rankedRoomCode = rm.room.code;
-    callPost({ action: 'join_room', code: rankedRoomCode, clientId: 'rc2', userId: userId, nickname: '도전자2' });
-    callPost({ action: 'push_event', code: rankedRoomCode, slot: 'host', type: 'round_result', payload: { winnerSlot: 'host', reason: '5목' } });
+    callPost({ action: 'join_room', code: rankedRoomCode, clientId: 'rc2', token: userToken, nickname: '도전자2' });
+    callPost({ action: 'set_ready', code: rankedRoomCode, clientId: 'rc2', ready: true });
+    const st = callPost({ action: 'push_event', code: rankedRoomCode, clientId: 'rc1', type: 'start_match', payload: {} });
+    assert.equal(st.ok, true);
+    atLater(20000, () => callPost({ action: 'push_event', code: rankedRoomCode, clientId: 'rc1', type: 'round_result', payload: { winnerSlot: 'host', reason: '5목' } }));
 
     const rk = callPost({ action: 'get_rankings', filter: 'all', sortBy: 'rating', token: user1Token });
     assert.equal(rk.ok, true);
-    assert.equal(rk.rankings[0].id, user1Id);
+    assert.equal(rk.rankings[0].nickname, '유저1');
     assert.equal(rk.rankings[0].rating, 1025);
     assert.equal(rk.rankings[0].wins, 1);
     assert.equal(rk.rankings[1].rating, 985);
@@ -347,17 +382,21 @@ export function runGasSimTests() {
     passed++;
   }
 
-  // 17. 관리자 비밀번호(113050) 인증 검증 (토큰 없음/오답 거절, 113050 허용)
+  // 17. 관리자 비밀번호 인증 검증 (미설정·토큰 없음·오답 거절, 정답 허용)
   {
     const denied = callPost({ action: 'admin_overview', token: userToken });
     assert.equal(denied.ok, false);
     assert.equal(denied.error, 'ADMIN_AUTH_REQUIRED');
 
-    const wrongAdm = callPost({ action: 'admin_auth', password: '000000' });
+    const notSet = callPost({ action: 'admin_auth', username: 'admin', password: '' });
+    assert.equal(notSet.error, 'ADMIN_NOT_CONFIGURED');
+    store.set('ADMIN_PASSWORD', ADMIN_PW);
+
+    const wrongAdm = callPost({ action: 'admin_auth', username: 'admin', password: '000000' });
     assert.equal(wrongAdm.ok, false);
     assert.equal(wrongAdm.error, 'INVALID_ADMIN_PASSWORD');
 
-    const okAdm = callPost({ action: 'admin_auth', password: '113050' });
+    const okAdm = callPost({ action: 'admin_auth', username: 'admin', password: ADMIN_PW });
     assert.equal(okAdm.ok, true);
     adminToken = okAdm.adminToken;
 
@@ -422,25 +461,25 @@ export function runGasSimTests() {
     assert.equal(exp.ok, true);
     assert.equal(exp.users.length, 3);
 
-    // AI 학습 대전 기록 -> 3인 랭킹 필터 정확히 반영 확인
+    // AI 학습 대전은 서버가 확인할 수 없으므로 온라인 랭킹에 반영되지 않아야 함
     const aiRes = callPost({ action: 'record_ai_match', token: user1Token, gameId: 'sumo-3p', maxPlayers: 3, won: true, reason: 'AI 학습' });
     assert.equal(aiRes.ok, true);
-    assert.equal(aiRes.user.byPlayers['3'].wins, 1);
+    assert.equal(aiRes.ranked, false);
 
     const rk3 = callPost({ action: 'get_rankings', filter: '3', sortBy: 'rating', token: user1Token });
     assert.equal(rk3.ok, true);
-    assert.equal(rk3.rankings[0].id, user1Id);
-    assert.equal(rk3.rankings[0].filterWins, 1);
-    assert.equal(rk3.rankings[0].filterWinRate, 100);
+    assert.ok(rk3.rankings.every((r) => r.filterWins === 0));
 
     const closeAll = callPost({ action: 'admin_close_all_rooms', adminToken });
     assert.equal(closeAll.ok, true);
 
-    const chPw = callPost({ action: 'admin_change_password', adminToken, newPassword: 'newpw99' });
+    const chPw = callPost({ action: 'admin_change_password', adminToken, newPassword: 'newpw9999' });
     assert.equal(chPw.ok, true);
-    const oldFail = callPost({ action: 'admin_auth', password: '113050' });
+    assert.equal(callPost({ action: 'admin_overview', adminToken }).ok, false, '비번을 바꾸면 옛 토큰은 막혀야 함');
+    assert.equal(callPost({ action: 'admin_overview', adminToken: chPw.adminToken }).ok, true);
+    const oldFail = callPost({ action: 'admin_auth', username: 'admin', password: ADMIN_PW });
     assert.equal(oldFail.ok, false);
-    const newOk = callPost({ action: 'admin_auth', password: 'newpw99' });
+    const newOk = callPost({ action: 'admin_auth', username: 'admin', password: 'newpw9999' });
     assert.equal(newOk.ok, true);
     adminToken = newOk.adminToken;
     passed++;
@@ -462,7 +501,190 @@ export function runGasSimTests() {
     passed++;
   }
 
+  passed += runGasSecurityTests();
+
   console.log(`[PASS] GAS + Drive DB + Auth + Ranking + Admin tests (${passed} scenarios)`);
+  return passed;
+}
+
+/** 실제로 가능했던 공격·사고를 다시 시도해 모두 막히는지 확인 */
+function runGasSecurityTests() {
+  let passed = 0;
+
+  // S1. Drive 읽기가 잠깐 실패해도 회원이 지워지지 않아야 함
+  {
+    const h = loadGasHarness();
+    for (let i = 0; i < 5; i++) h.callPost({ action: 'auth_register', username: 'keep' + i, password: 'pw1234' });
+    h.cacheMap.clear();
+    h.faults.read = true;
+    assert.equal(h.callPost({ action: 'auth_register', username: 'newbie', password: 'pw1234' }).ok, false);
+    h.faults.read = false;
+    assert.equal(h.callPost({ action: 'get_rankings' }).totalRanked, 5);
+    h.store.set('DUEL_DB_FILE_users', 'gone');
+    h.cacheMap.clear();
+    assert.equal(h.callPost({ action: 'auth_register', username: 'newbie', password: 'pw1234' }).ok, false, '있던 파일을 못 찾으면 새로 만들지 말아야 함');
+    passed++;
+  }
+
+  // S2. 회원이 많아 캐시 한도(100KB)를 넘어도 가입이 유실되지 않아야 함
+  {
+    const h = loadGasHarness();
+    for (let i = 0; i < 300; i++) h.callPost({ action: 'auth_register', username: 'm' + String(i).padStart(3, '0'), password: 'pw1234', nickname: '가나다라마바사' });
+    h.cacheMap.delete('DUEL_DB_TBL_users');
+    assert.equal(h.callPost({ action: 'get_rankings' }).totalRanked, 300);
+    passed++;
+  }
+
+  // S3. 관리자 비밀번호: 기본·짧은 비번 거절, 연속 오답 차단, 속성에서 직접 바꿔도 옛 토큰 무효
+  {
+    const h = loadGasHarness();
+    assert.equal(h.callPost({ action: 'admin_auth', username: 'admin', password: '113050' }).error, 'ADMIN_NOT_CONFIGURED', '서버 코드에 기본 비밀번호가 없어야 함');
+    h.store.set('ADMIN_PASSWORD', '12345');
+    assert.equal(h.callPost({ action: 'admin_auth', username: 'admin', password: '12345' }).error, 'ADMIN_NOT_CONFIGURED', '너무 짧은 비밀번호는 거절');
+    h.store.set('ADMIN_PASSWORD', ADMIN_PW);
+    assert.equal(h.callPost({ action: 'admin_auth', username: 'other', password: ADMIN_PW }).ok, false, '아이디가 틀리면 거절');
+    assert.equal(h.callPost({ action: 'auth_register', username: 'Admin', password: 'pw1234' }).error, 'USERNAME_TAKEN', 'admin으로 회원가입 불가');
+    const tok = h.callPost({ action: 'admin_auth', username: 'admin', password: ADMIN_PW }).adminToken;
+    assert.equal(h.callPost({ action: 'admin_overview', adminToken: tok }).ok, true);
+    assert.equal(atLater(13 * 3600e3, () => h.callPost({ action: 'admin_overview', adminToken: tok })).ok, false, '12시간 뒤 만료');
+    const tok2 = h.callPost({ action: 'admin_auth', username: 'admin', password: ADMIN_PW }).adminToken;
+    h.store.set('ADMIN_PASSWORD', 'changed-password');
+    assert.equal(h.callPost({ action: 'admin_overview', adminToken: tok2 }).ok, false);
+    for (let i = 0; i < 5; i++) h.callPost({ action: 'admin_auth', username: 'admin', password: 'x' + i });
+    assert.equal(h.callPost({ action: 'admin_auth', username: 'admin', password: 'changed-password' }).error, 'TOO_MANY_ATTEMPTS');
+    assert.equal(atLater(11 * 60e3, () => h.callPost({ action: 'admin_auth', username: 'admin', password: 'changed-password' })).ok, true);
+    passed++;
+  }
+
+  // S4. 회원 로그인 연속 오답 차단
+  {
+    const h = loadGasHarness();
+    h.callPost({ action: 'auth_register', username: 'victim', password: 'pw1234' });
+    for (let i = 0; i < 10; i++) h.callPost({ action: 'auth_login', username: 'victim', password: 'no' + i });
+    assert.equal(h.callPost({ action: 'auth_login', username: 'victim', password: 'pw1234' }).error, 'TOO_MANY_ATTEMPTS');
+    assert.equal(atLater(6 * 60e3, () => h.callPost({ action: 'auth_login', username: 'victim', password: 'pw1234' })).ok, true);
+    passed++;
+  }
+
+  // S5. 남의 열쇠·회원 번호가 새지 않고, 방 코드만 아는 사람은 아무것도 못 함
+  {
+    const h = loadGasHarness();
+    const a = h.callPost({ action: 'auth_register', username: 'alice', password: 'pw1234' });
+    const room = h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'SECRET_A', token: a.token });
+    const code = room.room.code;
+    h.callPost({ action: 'join_room', code, clientId: 'SECRET_B' });
+    for (const res of [
+      h.callPost({ action: 'probe_room', code }),
+      h.callPost({ action: 'poll_events', code, clientId: 'SECRET_B', lastSeq: 0 }),
+      h.callPost({ action: 'get_rankings' })
+    ]) {
+      const txt = JSON.stringify(res);
+      assert.equal(res.ok, true);
+      assert.ok(!txt.includes('SECRET_') && !txt.includes(a.user.id) && !txt.includes('"username"'), '민감한 값이 응답에 들어 있음');
+    }
+    for (const body of [
+      { action: 'update_settings', settings: { gameId: 'pong' } },
+      { action: 'set_ready', ready: true },
+      { action: 'heartbeat' },
+      { action: 'poll_events' },
+      { action: 'rtc_signal' },
+      { action: 'push_event', type: 'chat', payload: { text: 'x' } }
+    ]) {
+      assert.equal(h.callPost({ ...body, code, slot: 'host', clientId: 'attacker' }).ok, false, body.action);
+      assert.equal(h.callPost({ ...body, code, slot: 'host' }).ok, false, body.action);
+    }
+    h.callPost({ action: 'leave_room', code, slot: 'host', clientId: 'attacker' });
+    assert.ok(h.callPost({ action: 'probe_room', code }).room.players.host, '남이 방장을 쫓아낼 수 없어야 함');
+    for (const type of ['start_match', 'round_result', 'phase_change', 'rematch_approved', 'host_promoted']) {
+      assert.equal(h.callPost({ action: 'push_event', code, clientId: 'SECRET_B', slot: 'host', type, payload: { winnerSlot: 'guest' } }).ok, false, type);
+    }
+    passed++;
+  }
+
+  // S6. 랭킹 조작 시도
+  {
+    const h = loadGasHarness();
+    const reg = (u) => h.callPost({ action: 'auth_register', username: u, password: 'pw1234', nickname: u });
+    const cheat = reg('cheat');
+    const victim = reg('victim');
+    const friend = reg('friend');
+    const score = (u) => h.callPost({ action: 'get_rankings' }).rankings.find((r) => r.nickname === u);
+
+    for (let i = 0; i < 50; i++) h.callPost({ action: 'record_ai_match', token: cheat.token, won: true, maxPlayers: 2 });
+    assert.equal(score('cheat').wins, 0);
+
+    // 남의 회원 번호를 적어 들어온 가짜 참가자
+    let code = h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'k1', token: cheat.token }).room.code;
+    h.callPost({ action: 'join_room', code, clientId: 'k2', userId: victim.user.id });
+    h.callPost({ action: 'set_ready', code, clientId: 'k2', ready: true });
+    const play = (c, host, winnerSlot = 'host') => {
+      assert.equal(h.callPost({ action: 'push_event', code: c, clientId: host, type: 'start_match', payload: {} }).ok, true);
+      return atLater(10000, () => h.callPost({ action: 'push_event', code: c, clientId: host, type: 'round_result', payload: { winnerSlot } }));
+    };
+    play(code, 'k1');
+    assert.equal(score('victim').losses, 0);
+    assert.equal(score('victim').rating, 1000);
+    assert.equal(score('cheat').wins, 0, '비회원 상대로는 점수가 오르지 않음');
+
+    // 같은 계정 두 개
+    code = h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'd1', token: cheat.token }).room.code;
+    h.callPost({ action: 'join_room', code, clientId: 'd2', token: cheat.token });
+    h.callPost({ action: 'set_ready', code, clientId: 'd2', ready: true });
+    play(code, 'd1');
+    assert.equal(score('cheat').wins, 0);
+
+    // 진짜 회원끼리: 반영되지만 결과만 반복해서 보내거나 하루 한도를 넘기면 무시
+    code = h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'r1', token: cheat.token }).room.code;
+    h.callPost({ action: 'join_room', code, clientId: 'r2', token: friend.token });
+    assert.equal(h.callPost({ action: 'push_event', code, clientId: 'r1', type: 'start_match', payload: {} }).ok, false, '상대가 준비하기 전에는 시작 불가');
+    h.callPost({ action: 'set_ready', code, clientId: 'r2', ready: true });
+    for (let i = 0; i < 5; i++) h.callPost({ action: 'push_event', code, clientId: 'r1', type: 'round_result', payload: { winnerSlot: 'host' } });
+    assert.equal(score('cheat').wins, 0, '시작하지 않은 경기는 무시');
+    play(code, 'r1');
+    assert.equal(score('cheat').wins, 1);
+    assert.equal(score('cheat').rating, 1025);
+    assert.equal(score('friend').rating, 985);
+    for (let i = 0; i < 5; i++) atLater(20000, () => h.callPost({ action: 'push_event', code, clientId: 'r1', type: 'round_result', payload: { winnerSlot: 'host' } }));
+    assert.equal(score('cheat').wins, 1, '한 경기에 한 번만');
+    for (let i = 0; i < 20; i++) play(code, 'r1');
+    assert.equal(score('cheat').wins, 10, '같은 상대와는 하루 10판까지만');
+    passed++;
+  }
+
+  // S7. 재대결도 정식 경기로 기록
+  {
+    const h = loadGasHarness();
+    const a = h.callPost({ action: 'auth_register', username: 'aaa', password: 'pw1234', nickname: 'aaa' });
+    const b = h.callPost({ action: 'auth_register', username: 'bbb', password: 'pw1234', nickname: 'bbb' });
+    const code = h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'x1', token: a.token }).room.code;
+    h.callPost({ action: 'join_room', code, clientId: 'x2', token: b.token });
+    h.callPost({ action: 'set_ready', code, clientId: 'x2', ready: true });
+    h.callPost({ action: 'push_event', code, clientId: 'x1', type: 'start_match', payload: {} });
+    atLater(9000, () => h.callPost({ action: 'push_event', code, clientId: 'x1', type: 'round_result', payload: { winnerSlot: 'guest' } }));
+    h.callPost({ action: 'push_event', code, clientId: 'x1', type: 'rematch_vote' });
+    h.callPost({ action: 'push_event', code, clientId: 'x2', type: 'rematch_vote' });
+    atLater(9000, () => h.callPost({ action: 'push_event', code, clientId: 'x1', type: 'round_result', payload: { winnerSlot: 'guest' } }));
+    assert.equal(h.callPost({ action: 'get_rankings' }).rankings[0].wins, 2);
+    passed++;
+  }
+
+  // S8. 정지 계정·점검 모드·비회원 금지를 서버가 막아야 함
+  {
+    const h = loadGasHarness();
+    h.store.set('ADMIN_PASSWORD', ADMIN_PW);
+    const adminToken = h.callPost({ action: 'admin_auth', username: 'admin', password: ADMIN_PW }).adminToken;
+    const u = h.callPost({ action: 'auth_register', username: 'bad', password: 'pw1234' });
+    h.callPost({ action: 'admin_update_user', adminToken, userId: u.user.id, patch: { banned: true } });
+    assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b', token: u.token }).error, 'USER_BANNED');
+    h.callPost({ action: 'admin_update_system', adminToken, patch: { allowGuestPlay: false } });
+    assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b' }).error, 'LOGIN_REQUIRED');
+    assert.equal(h.callPost({ action: 'quick_match', clientId: 'b' }).error, 'LOGIN_REQUIRED');
+    h.callPost({ action: 'admin_update_system', adminToken, patch: { allowGuestPlay: true, maintenanceMode: true } });
+    assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b' }).error, 'MAINTENANCE');
+    assert.equal(h.callPost({ action: 'create_room', maxPlayers: 2, clientId: 'b', adminToken }).ok, true);
+    passed++;
+  }
+
   return passed;
 }
 

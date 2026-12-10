@@ -1,6 +1,6 @@
 /**
  * DUEL ARENA 메인 부트스트랩
- * - 비회원 즉시 플레이, 회원 인증, 실시간 랭킹, 비밀번호(113050) 보호 관리자 대시보드,
+ * - 비회원 즉시 플레이, 회원 인증, 실시간 랭킹, 비밀번호 보호 관리자 대시보드,
  *   환경 설정 모달, AI 학습 대전, 3,000종 카탈로그 통합
  */
 
@@ -101,6 +101,10 @@ async function boot() {
       renderAnnouncement(network.systemConfig);
       lobbyCtrl.renderCatalog();
       updateAdminNavVisibility();
+    },
+    onAdminLogin: () => {
+      updateAdminNavVisibility();
+      openAdminPortal();
     }
   });
 
@@ -185,6 +189,14 @@ async function boot() {
     }
   });
 
+  network.addEventListener('kicked', (e) => {
+    gameShell.cleanup();
+    qs('#result-modal')?.classList.add('hidden');
+    roomCtrl.clearChat();
+    switchView('#view-lobby');
+    showToast(e.detail?.message || '방에서 나왔습니다.', 'error');
+  });
+
   network.addEventListener('event', (e) => {
     const evt = e.detail;
     roomCtrl.handleRoomEvent(evt);
@@ -261,12 +273,14 @@ async function boot() {
     }
   });
 
-  // Apply ?gas=URL from invite link before session restore so invited friends join the same GAS backend
+  // 초대 링크의 ?gas=서버주소: 링크는 누구나 만들 수 있으므로 저장하지 않고, 이 탭에서 비회원으로만 연결한다.
   const params = new URLSearchParams(window.location.search);
   const gasParam = params.get('gas');
   if (gasParam && /^https:\/\/script\.google\.com\/macros\//i.test(gasParam)) {
-    const updatedPing = network.setGasUrl(gasParam);
-    if (pingTextEl) pingTextEl.textContent = updatedPing;
+    if (network.connectGuestServer(gasParam)) {
+      showToast('초대 링크의 서버에 비회원으로 연결했습니다. 여기서는 로그인할 수 없어요.');
+    }
+    if (pingTextEl) pingTextEl.textContent = network.getPingText();
     settingsCtrl.syncInputs();
   }
 

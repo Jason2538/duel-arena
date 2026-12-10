@@ -454,7 +454,9 @@ export class SettingsController {
     }
     if (this.netStatusEl) {
       const effective = this.network?.getEffectiveGasUrl?.() || '';
-      this.netStatusEl.textContent = effective
+      this.netStatusEl.textContent = this.network?.guestServerUrl
+        ? '현재: 초대 링크로 연결된 서버 (비회원 전용)'
+        : effective
         ? '현재: 온라인 GAS 서버 연결 모드'
         : '현재: 로컬 멀티탭 모드 (서버 URL 미설정)';
     }

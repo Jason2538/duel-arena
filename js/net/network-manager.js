@@ -10,28 +10,36 @@ import { GasTransport } from './transport-gas.js';
 import { LocalTransport } from './transport-local.js';
 import { RtcMesh } from './rtc-mesh.js';
 
-const CLIENT_ID_KEY = 'duel_arena_client_id';
+const CLIENT_ID_KEY = 'duel_arena_client_key'; // 서버가 본인 확인에 쓰는 열쇠 (추측할 수 없어야 함)
 const NICK_KEY = 'duel_arena_nickname';
 const AUTH_TOKEN_KEY = 'duel_arena_auth_token';
 const ADMIN_TOKEN_KEY = 'duel_arena_admin_token';
 const GAS_URL_OVERRIDE_KEY = 'duel_arena_gas_url';
 
+const GUEST_SERVER_MESSAGE = '초대 링크로 연결된 서버에서는 안전을 위해 비회원으로만 이용할 수 있습니다.';
+
+function createClientId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return 'c_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 function getOrCreateClientId() {
   try {
     let id = sessionStorage.getItem(CLIENT_ID_KEY);
     if (!id) {
-      id = 'c_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      id = createClientId();
       sessionStorage.setItem(CLIENT_ID_KEY, id);
     }
     return id;
   } catch (_) {
-    return 'c_' + Math.random().toString(36).slice(2, 10);
+    return createClientId();
   }
 }
 
 export class NetworkManager extends EventTarget {
   constructor() {
     super();
+    this.guestServerUrl = ''; // 초대 링크(?gas=)로 연결된 서버. 저장하지 않으며 비회원으로만 이용
     const effectiveUrl = this.getEffectiveGasUrl();
     this.isLocalMode = !effectiveUrl;
     this.transport = this.isLocalMode ? new LocalTransport() : new GasTransport(effectiveUrl);
@@ -111,16 +119,51 @@ export class NetworkManager extends EventTarget {
   }
 
   getEffectiveGasUrl() {
-    return this.getCustomGasUrl() || (GAS_WEBAPP_URL || '').trim();
+    return this.guestServerUrl || this.getCustomGasUrl() || (GAS_WEBAPP_URL || '').trim();
+  }
+
+  /** 초대 링크에 넣을 서버 주소. 사이트 기본 서버면 넣을 필요가 없다. */
+  getInviteGasUrl() {
+    const url = this.getEffectiveGasUrl();
+    return url === (GAS_WEBAPP_URL || '').trim() ? '' : url;
   }
 
   setGasUrl(url) {
+    const before = this.getEffectiveGasUrl();
+    this.guestServerUrl = '';
     const clean = String(url || '').trim();
     try {
       if (clean) localStorage.setItem(GAS_URL_OVERRIDE_KEY, clean);
       else localStorage.removeItem(GAS_URL_OVERRIDE_KEY);
     } catch (_) {}
 
+    if (this.getEffectiveGasUrl() !== before) {
+      // 이전 서버의 로그인 정보를 새 서버로 보내지 않는다.
+      this._saveAuthToken('');
+      this._saveAdminToken('');
+      this.currentUser = null;
+      this._emit('auth', { user: null });
+    }
+    return this._switchTransport();
+  }
+
+  /**
+   * 초대 링크에 적힌 서버로 이번 탭에서만 연결한다.
+   * 링크는 누구나 만들 수 있으므로 주소를 저장하지 않고, 로그인 정보도 절대 보내지 않는다.
+   * 이미 쓰고 있는 서버와 같은 주소면 아무것도 바꾸지 않고 false.
+   */
+  connectGuestServer(url) {
+    const clean = String(url || '').trim();
+    if (!clean || clean === this.getEffectiveGasUrl()) return false;
+    this.guestServerUrl = clean;
+    this.authToken = '';
+    this.adminToken = '';
+    this.currentUser = null;
+    this._switchTransport();
+    return true;
+  }
+
+  _switchTransport() {
     if (this.transport && typeof this.transport.close === 'function') {
       this.transport.close();
     }
@@ -150,6 +193,7 @@ export class NetworkManager extends EventTarget {
   }
 
   _saveAuthToken(token) {
+    if (this.guestServerUrl) return; // 원래 서버의 로그인 정보를 건드리지 않음
     this.authToken = token || '';
     try {
       if (this.authToken) localStorage.setItem(AUTH_TOKEN_KEY, this.authToken);
@@ -166,6 +210,7 @@ export class NetworkManager extends EventTarget {
   }
 
   _saveAdminToken(token) {
+    if (this.guestServerUrl) return;
     this.adminToken = token || '';
     try {
       if (this.adminToken) sessionStorage.setItem(ADMIN_TOKEN_KEY, this.adminToken);
@@ -217,17 +262,24 @@ export class NetworkManager extends EventTarget {
 
   // ----- Auth API -----
   async register({ username, password, nickname }) {
+    if (this.guestServerUrl) return { ok: false, error: 'GUEST_SERVER', message: GUEST_SERVER_MESSAGE };
     const res = await this.transport.request('auth_register', { username, password, nickname });
     return this._applyAuthResponse(res);
   }
 
   async login({ username, password }) {
+    if (this.guestServerUrl) return { ok: false, error: 'GUEST_SERVER', message: GUEST_SERVER_MESSAGE };
     const res = await this.transport.request('auth_login', { username, password });
     return this._applyAuthResponse(res);
   }
 
   async fetchMe() {
-    const res = await this.transport.request('auth_me', { token: this.authToken });
+    let res;
+    try {
+      res = await this.transport.request('auth_me', { token: this.authToken });
+    } catch (_) {
+      res = { ok: false, error: 'NETWORK_ERROR', message: '서버에 연결하지 못했습니다.' };
+    }
     if (res.system) {
       this.systemConfig = res.system;
       this._emit('system', { system: this.systemConfig });
@@ -238,7 +290,8 @@ export class NetworkManager extends EventTarget {
       this._emit('auth', { user: this.currentUser });
     } else {
       this.currentUser = null;
-      this._saveAuthToken('');
+      // 잠깐의 서버 오류로는 로그인 정보를 지우지 않는다.
+      if (res.error === 'UNAUTHORIZED' || res.error === 'USER_BANNED') this._saveAuthToken('');
       this._emit('auth', { user: null });
     }
     return res;
@@ -265,8 +318,9 @@ export class NetworkManager extends EventTarget {
   }
 
   // ----- Admin API -----
-  async adminLogin(password) {
-    const res = await this.transport.request('admin_auth', { password });
+  async adminLogin(username, password) {
+    if (this.guestServerUrl) return { ok: false, error: 'GUEST_SERVER', message: GUEST_SERVER_MESSAGE };
+    const res = await this.transport.request('admin_auth', { username, password });
     if (res.ok && res.adminToken) {
       this._saveAdminToken(res.adminToken);
     }
@@ -338,11 +392,13 @@ export class NetworkManager extends EventTarget {
   }
 
   async adminChangePassword(newPassword) {
-    return this.transport.request('admin_change_password', {
+    const res = await this.transport.request('admin_change_password', {
       token: this.authToken,
       adminToken: this.adminToken,
       newPassword
     });
+    if (res.ok && res.adminToken) this._saveAdminToken(res.adminToken);
+    return res;
   }
 
   async adminExportDb() {
@@ -367,7 +423,8 @@ export class NetworkManager extends EventTarget {
   }
 
   // ----- Room State & Polling -----
-  _applyRoomSnapshot(room) {
+  /** mySlot: 온라인 서버가 알려 준 내 자리 (다른 사람의 열쇠는 서버가 보내지 않음) */
+  _applyRoomSnapshot(room, mySlot = null) {
     if (!room) return;
     if (this.room && this.room.code === room.code && typeof room.version === 'number') {
       if (room.version < this.lastVersion) {
@@ -378,7 +435,9 @@ export class NetworkManager extends EventTarget {
       this.lastVersion = room.version || 1;
     }
 
-    if (room.players) {
+    if (mySlot) {
+      this.slot = mySlot;
+    } else if (room.players) {
       for (const [s, p] of Object.entries(room.players)) {
         if (p && p.clientId === this.clientId) {
           this.slot = s;
@@ -396,6 +455,8 @@ export class NetworkManager extends EventTarget {
     const res = await this.transport.request('create_room', {
       maxPlayers: Number(maxPlayers),
       clientId: this.clientId,
+      token: this.authToken,
+      adminToken: this.adminToken,
       userId: this.currentUser?.id || null,
       nickname: this.nickname || this.currentUser?.nickname || '호스트'
     });
@@ -414,6 +475,8 @@ export class NetworkManager extends EventTarget {
     const res = await this.transport.request('join_room', {
       code,
       clientId: this.clientId,
+      token: this.authToken,
+      adminToken: this.adminToken,
       userId: this.currentUser?.id || null,
       nickname: this.nickname || this.currentUser?.nickname || '플레이어'
     });
@@ -430,6 +493,8 @@ export class NetworkManager extends EventTarget {
       try {
         const res = await this.transport.request('quick_match', {
           clientId: this.clientId,
+          token: this.authToken,
+          adminToken: this.adminToken,
           userId: this.currentUser?.id || null,
           nickname: this.nickname || this.currentUser?.nickname || '도전자'
         });
@@ -486,11 +551,12 @@ export class NetworkManager extends EventTarget {
       if (this.room && this.slot) {
         this.transport.request('heartbeat', {
           code: this.room.code,
+          clientId: this.clientId,
           slot: this.slot
         }).then((res) => {
           if (res.ok && res.room) {
             this._updateServerClock(res.serverTime);
-            this._applyRoomSnapshot(res.room);
+            this._applyRoomSnapshot(res.room, res.mySlot);
           }
         }).catch(() => {});
       }
@@ -528,6 +594,7 @@ export class NetworkManager extends EventTarget {
     try {
       const res = await this.transport.request('poll_events', {
         code: this.room.code,
+        clientId: this.clientId,
         slot: this.slot,
         lastSeq: this.lastSeq,
         lastSignalId: this.lastSignalId
@@ -535,7 +602,7 @@ export class NetworkManager extends EventTarget {
       if (!this.room || !this.slot) return;
       if (res.ok) {
         this._updateServerClock(res.serverTime);
-        if (res.room) this._applyRoomSnapshot(res.room);
+        if (res.room) this._applyRoomSnapshot(res.room, res.mySlot);
         if (Array.isArray(res.events)) {
           for (const evt of res.events) {
             if (evt.seq <= this.lastSeq || this.seenSeqs.has(evt.seq)) continue;
@@ -559,6 +626,8 @@ export class NetworkManager extends EventTarget {
           }
         }
         this._emit('ping', { text: this.getPingText() });
+      } else if (res.error === 'NOT_IN_ROOM') {
+        await this._rejoinRoom();
       }
     } catch (_) {
     } finally {
@@ -573,12 +642,25 @@ export class NetworkManager extends EventTarget {
     }
   }
 
+  /** 오래 자리를 비워 방에서 빠졌을 때: 다시 들어가 보고, 안 되면 방을 나간 것으로 처리 */
+  async _rejoinRoom() {
+    const code = this.room?.code;
+    if (!code) return;
+    const res = await this.joinRoom(code, this.nickname);
+    if (res.ok) return;
+    this.closeRtc();
+    this.stopPolling();
+    this.room = null;
+    this.slot = null;
+    this._emit('kicked', { message: res.message || '방에서 나왔습니다.' });
+  }
+
   async resync() {
     if (!this.room) return;
-    const res = await this.transport.request('sync_state', { code: this.room.code });
+    const res = await this.transport.request('sync_state', { code: this.room.code, clientId: this.clientId });
     if (res.ok && res.room) {
       this._updateServerClock(res.serverTime);
-      this._applyRoomSnapshot(res.room);
+      this._applyRoomSnapshot(res.room, res.mySlot);
     }
     this.pollNow();
   }
@@ -587,6 +669,7 @@ export class NetworkManager extends EventTarget {
     if (!this.room || this.slot !== 'host') return { ok: false };
     const res = await this.transport.request('update_settings', {
       code: this.room.code,
+      clientId: this.clientId,
       slot: this.slot,
       settings
     });
@@ -598,6 +681,7 @@ export class NetworkManager extends EventTarget {
     if (!this.room || !this.slot) return { ok: false };
     const res = await this.transport.request('set_ready', {
       code: this.room.code,
+      clientId: this.clientId,
       slot: this.slot,
       ready: Boolean(ready)
     });
@@ -609,13 +693,14 @@ export class NetworkManager extends EventTarget {
     if (!this.room || !this.slot) return { ok: false };
     const res = await this.transport.request('push_event', {
       code: this.room.code,
+      clientId: this.clientId,
       slot: this.slot,
       type,
       payload
     });
     if (res.ok && res.room) {
       this._updateServerClock(res.serverTime);
-      this._applyRoomSnapshot(res.room);
+      this._applyRoomSnapshot(res.room, res.mySlot);
       this.pollNow();
     }
     return res;
@@ -630,7 +715,7 @@ export class NetworkManager extends EventTarget {
     this.slot = null;
     if (code && slot) {
       try {
-        await this.transport.request('leave_room', { code, slot });
+        await this.transport.request('leave_room', { code, clientId: this.clientId, slot });
       } catch (_) {}
     }
     this._emit('left', {});
@@ -671,6 +756,7 @@ export class NetworkManager extends EventTarget {
         if (!this.room) return;
         this.transport.request('rtc_signal', {
           code: this.room.code,
+          clientId: this.clientId,
           slot: this.slot,
           toSlot,
           signal

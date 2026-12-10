@@ -79,7 +79,9 @@ export class RankingController {
   _renderMyRank(rank, entry, total) {
     if (!this.myRankEl) return;
     if (!entry) {
-      this.myRankEl.textContent = '비회원 상태입니다. 로그인 후 대전하거나 AI 학습 대전을 완료하면 내 순위가 기록됩니다.';
+      this.myRankEl.textContent = this.network.isLocalMode
+        ? '비회원 상태입니다. 로그인 후 대전하거나 AI 학습 대전을 완료하면 내 순위가 기록됩니다.'
+        : '비회원 상태입니다. 로그인한 회원끼리 대결하면 내 순위가 기록됩니다.';
       return;
     }
     const wins = entry.filterWins ?? entry.wins ?? 0;
@@ -126,7 +128,7 @@ export class RankingController {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>${u.rank}</td>
-        <td><strong>${escapeHtml(u.nickname)}</strong> <span class="hud-sub">@${escapeHtml(u.username)}</span></td>
+        <td><strong>${escapeHtml(u.nickname)}</strong>${u.username ? ` <span class="hud-sub">@${escapeHtml(u.username)}</span>` : ''}</td>
         <td>${u.rating}</td>
         <td>${wins}승 ${losses}패</td>
         <td>${rate}%</td>

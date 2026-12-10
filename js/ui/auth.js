@@ -6,9 +6,10 @@ import { qs, qsa, showToast } from '../utils/dom.js';
 import { sound } from '../utils/sound.js';
 
 export class AuthController {
-  constructor({ network, onAuthChanged }) {
+  constructor({ network, onAuthChanged, onAdminLogin }) {
     this.network = network;
     this.onAuthChanged = onAuthChanged;
+    this.onAdminLogin = onAdminLogin;
     this.mode = 'login';
 
     this.overlay = qs('#auth-overlay');
@@ -87,6 +88,20 @@ export class AuthController {
 
     if (this.submitBtn) this.submitBtn.disabled = true;
     try {
+      // 일반 로그인 창에 관리자 아이디를 넣어도 관리자 페이지로 들어간다.
+      if (this.mode === 'login' && username.toLowerCase() === 'admin') {
+        const adminRes = await this.network.adminLogin(username, password);
+        if (!adminRes.ok) {
+          showToast(adminRes.message || '관리자 로그인에 실패했습니다.', 'error');
+          return;
+        }
+        sound.play('start');
+        this.closeAuthOverlay();
+        if (this.passwordInput) this.passwordInput.value = '';
+        if (this.onAdminLogin) this.onAdminLogin();
+        return;
+      }
+
       const res = this.mode === 'register'
         ? await this.network.register({ username, password, nickname })
         : await this.network.login({ username, password });

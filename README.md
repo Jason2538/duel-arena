@@ -25,10 +25,13 @@
 export const GAS_WEBAPP_URL = 'https://script.google.com/macros/s/여기에_복사한_URL/exec';
 ```
 
-### 3단계: GitHub Pages 배포 & 첫 관리자 계정 생성 (1분)
+### 3단계: 관리자 비밀번호 정하기 & GitHub Pages 배포 (1분)
 1. 이 폴더 전체를 GitHub 저장소에 Push합니다. (`.nojekyll` 파일이 이미 포함되어 있습니다.)
 2. GitHub 저장소 **Settings → Pages**에서 Source를 `Deploy from a branch` (`main` / `root`)로 선택하고 저장합니다.
-3. 배포된 사이트에 접속해 **첫 번째로 회원가입**을 완료하면 해당 계정에 **자동으로 관리자(`admin`) 권한**이 부여되어 상단 `관리자` 페이지에 접근할 수 있습니다.
+3. Apps Script 편집기 왼쪽 **톱니바퀴(프로젝트 설정) → 스크립트 속성 → 스크립트 속성 추가**에서 이름 `ADMIN_PASSWORD`, 값에 **6자 이상 비밀번호**를 넣고 저장합니다. 이 저장소는 누구나 볼 수 있으니 비밀번호를 코드에 적지 마세요.
+4. 배포된 사이트에서 왼쪽 위 **DUEL ARENA 로고를 빠르게 5번** 누르고 아이디 `admin`과 그 비밀번호를 입력하면 관리자 페이지가 열립니다.
+
+> `gas/Code.gs`를 고친 뒤에는 Apps Script에서 **배포 → 배포 관리 → 수정 → 새 버전**으로 다시 배포해야 적용됩니다.
 
 ---
 

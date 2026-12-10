@@ -69,7 +69,7 @@ export class AdminController {
     this.authForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const pw = this.passwordInput?.value || '';
-      const res = await this.network.adminLogin(pw);
+      const res = await this.network.adminLogin(qs('#admin-username-input')?.value || '', pw);
       if (!res.ok) {
         sound.play('hit');
         showToast(res.message || '비밀번호가 올바르지 않습니다.', 'error');
@@ -225,7 +225,8 @@ export class AdminController {
     this._pendingGrant = onGranted;
     if (this.passwordInput) this.passwordInput.value = '';
     this.authModal?.classList.remove('hidden');
-    this.passwordInput?.focus();
+    const idInput = qs('#admin-username-input');
+    (idInput && !idInput.value ? idInput : this.passwordInput)?.focus();
   }
 
   switchTab(tab) {

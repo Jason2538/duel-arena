@@ -9,7 +9,10 @@ const QM_KEY = 'DUEL_LOCAL_QM_QUEUE';
 const QM_MATCH_PREFIX = 'DUEL_LOCAL_QM_MATCH_';
 const SESS_PREFIX = 'DUEL_LOCAL_SESS_';
 const ADM_SESS_PREFIX = 'DUEL_LOCAL_ADM_';
-const DEFAULT_ADMIN_PASS = '113050';
+const ADMIN_USERNAME = 'admin';
+// 로컬 모드(서버 없음)의 관리자 화면은 이 브라우저에 저장된 자료만 다룬다.
+const LOCAL_ADMIN_PASS = '113050';
+const ADMIN_PASS_MIN_LEN = 6;
 const DB_USERS_KEY = 'DUEL_LOCAL_DB_USERS';
 const DB_MATCHES_KEY = 'DUEL_LOCAL_DB_MATCHES';
 const DB_SYSTEM_KEY = 'DUEL_LOCAL_DB_SYSTEM';
@@ -127,7 +130,7 @@ export class LocalTransport {
 
   _getAdminPass() {
     const p = this._load(ADM_PASS_KEY);
-    return p ? String(p) : DEFAULT_ADMIN_PASS;
+    return p ? String(p) : LOCAL_ADMIN_PASS;
   }
 
   _saveSystem(sys) {
@@ -393,6 +396,9 @@ export class LocalTransport {
         const username = rawUser.toLowerCase();
         const password = String(body.password || '');
         const nickname = sanitizeNickname(body.nickname || rawUser, '플레이어');
+        if (username === ADMIN_USERNAME) {
+          return { ok: false, error: 'USERNAME_TAKEN', message: '사용할 수 없는 아이디입니다.' };
+        }
         if (!/^[a-z0-9_]{3,16}$/.test(username)) {
           return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
         }
@@ -462,8 +468,9 @@ export class LocalTransport {
       }
 
       case 'admin_auth': {
-        if (String(body.password || '') !== this._getAdminPass()) {
-          return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 비밀번호가 올바르지 않습니다.' };
+        const adminName = String(body.username || '').trim().toLowerCase();
+        if (adminName !== ADMIN_USERNAME || String(body.password || '') !== this._getAdminPass()) {
+          return { ok: false, error: 'INVALID_ADMIN_PASSWORD', message: '관리자 아이디 또는 비밀번호가 올바르지 않습니다.' };
         }
         const adminToken = 'adm_' + now.toString(36) + '_' + Math.random().toString(36).slice(2);
         this._save(ADM_SESS_PREFIX + adminToken, { createdAt: now });
@@ -657,9 +664,12 @@ export class LocalTransport {
         const auth = this._requireAdmin(body);
         if (!auth.ok) return auth;
         const username = String(body.username || '').trim().toLowerCase();
-        const password = String(body.password || '1234');
+        const password = String(body.password || '');
         const nickname = sanitizeNickname(body.nickname || username, '회원');
         const rating = Math.max(100, Number(body.rating || 1000));
+        if (username === ADMIN_USERNAME) {
+          return { ok: false, error: 'USERNAME_TAKEN', message: '사용할 수 없는 아이디입니다.' };
+        }
         if (!/^[a-z0-9_]{3,16}$/.test(username)) {
           return { ok: false, error: 'INVALID_USERNAME', message: '아이디는 영문 소문자·숫자·밑줄 3~16자여야 합니다.' };
         }
@@ -701,8 +711,8 @@ export class LocalTransport {
         const auth = this._requireAdmin(body);
         if (!auth.ok) return auth;
         const nextPw = String(body.newPassword || '').trim();
-        if (nextPw.length < 4) {
-          return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 4자 이상이어야 합니다.' };
+        if (nextPw.length < ADMIN_PASS_MIN_LEN) {
+          return { ok: false, error: 'INVALID_PASSWORD', message: '새 비밀번호는 6자 이상이어야 합니다.' };
         }
         this._save(ADM_PASS_KEY, nextPw);
         return { ok: true, serverTime: now };
